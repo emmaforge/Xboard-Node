@@ -52,11 +52,17 @@ type ReportPayload struct {
 	Traffic map[int][2]int64
 	Alive   map[int][]string
 	Online  map[int]int
-	CPU     float64
-	Mem     [2]uint64
-	Swap    [2]uint64
-	Disk    [2]uint64
-	Metrics map[string]interface{}
+	// ReportID identifies one flushed batch of traffic deltas. A batch
+	// that is restored after a failed send keeps its ID on the retry,
+	// so a panel that dedupes on it can avoid double-counting a batch
+	// whose first send actually landed but whose response was lost.
+	// Panels that do not know the field ignore it.
+	ReportID string
+	CPU      float64
+	Mem      [2]uint64
+	Swap     [2]uint64
+	Disk     [2]uint64
+	Metrics  map[string]interface{}
 }
 
 type PushClient interface {

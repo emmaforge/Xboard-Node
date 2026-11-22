@@ -1178,7 +1178,23 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
-	return os.WriteFile(path, data, 0o600)
+	return atomicWriteFile(path, data, 0o600)
+}
+
+// atomicWriteFile writes data to a temp file in the same directory and
+// renames it into place, mirroring internal/cert: a crash or power loss
+// mid-write must not leave a truncated config or credentials file that
+// the daemon then fails to start on. The temp file is chmod'ed
+// explicitly because os.WriteFile only applies perm when creating it.
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, perm); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func pruneCredentialKeys(path string, removed []config.Config) error {
@@ -1211,6 +1227,10 @@ func pruneCredentialKeys(path string, removed []config.Config) error {
 		if idx := strings.Index(trimmed, "="); idx >= 0 {
 			key = trimmed[:idx]
 		}
+		// Lines may use the shell form "export FOO_TOKEN=..."; the
+		// recorded key is the bare env name, so strip the prefix
+		// before comparing or the entry is never pruned.
+		key = strings.TrimSpace(strings.TrimPrefix(key, "export "))
 		if _, ok := removeKeys[key]; ok {
 			continue
 		}
@@ -1220,7 +1240,7 @@ func pruneCredentialKeys(path string, removed []config.Config) error {
 	if output != "" {
 		output += "\n"
 	}
-	return os.WriteFile(path, []byte(output), 0o600)
+	return atomicWriteFile(path, []byte(output), 0o600)
 }
 
 func writeInstallMeta(path string, root *config.RootConfig) error {
@@ -1883,7 +1903,7 @@ func writeInstallMetaVersioned(path string, root *config.RootConfig, ver, latest
 		return fmt.Errorf("marshal install meta: %w", err)
 	}
 	data = append(data, '\n')
-	return os.WriteFile(path, data, 0o644)
+	return atomicWriteFile(path, data, 0o644)
 }
 
 // runConfigHealthPort reads health_port from an existing config file and

@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
@@ -93,6 +94,26 @@ type Service struct {
 	pullBackoff    apiBackoff // backoff for panel pull failures
 	pushBackoff    apiBackoff // backoff for panel push failures
 
+	// Report-batch state for traffic reporting. pendingReportID is the
+	// id of the delta batch currently in the flush/retry cycle: it is
+	// minted when a new batch is flushed, kept while a failed batch is
+	// restored and re-sent, and cleared once a send succeeds, so a
+	// deduping panel can recognise a retry of the same batch.
+	// restAliveHash is the alive-IP snapshot hash last confirmed sent
+	// in a REST report. Both are touched by the report goroutine as
+	// well as the main loop, so they are guarded by reportMu.
+	reportMu        sync.Mutex
+	pendingReportID string
+	restAliveHash   string
+
+	// wsAliveHash is the alive-IP snapshot hash last confirmed queued
+	// via the WS device report. Main-loop goroutine only (device
+	// ticker and handleWSStatus), so no lock is needed. Reset on WS
+	// (re)connect: the panel clears its per-node device state when a
+	// node re-authenticates, so the current snapshot must be re-sent
+	// even if it has not changed.
+	wsAliveHash string
+
 	// pushActive prevents overlapping push/pull goroutines.
 	pushActive atomic.Bool
 	pullActive atomic.Bool
@@ -108,6 +129,24 @@ type Service struct {
 	machineMailbox   *controlplane.NodeMailbox
 	machineMailboxCh <-chan struct{}
 
+	// stateEpoch counts how many times users/config state has been
+	// applied on the main loop (WS events and pull results). A pull
+	// captures the epoch when its fetch starts; if the epoch moved
+	// before the result is applied, the snapshot may be older than
+	// state a WS event already delivered, and applying it would roll
+	// the service back. Main-loop goroutine only.
+	stateEpoch uint64
+
+	// configSyncPending means a config update was received but the
+	// kernel apply (Reload, or the fallback Start) failed, so
+	// lastConfig/lastConfigHash still hold the previous config. The
+	// track tick re-pulls while it is set: the pulled config's hash
+	// differs from the retained old hash, so applyPullResult applies
+	// it again. Cleared by any successful config apply, or by a pull
+	// that confirms the panel config matches lastConfigHash again.
+	// Main-loop goroutine only.
+	configSyncPending bool
+
 	// metricsMu: lastUsers, lastConfig, wsClient, wsDisconnectAt (buildMetrics vs main loop).
 	metricsMu sync.RWMutex
 }
@@ -119,6 +158,8 @@ type pullResult struct {
 	configHash  string
 	userHash    string
 	certChanged bool
+	// epoch is the Service.stateEpoch captured when the fetch started.
+	epoch uint64
 }
 
 // apiBackoff implements simple exponential backoff for API failures.
@@ -525,6 +566,10 @@ func (s *Service) handleWSStatus(ctx context.Context, status controlplane.Status
 		s.metricsMu.Lock()
 		s.wsDisconnectAt = time.Time{}
 		s.metricsMu.Unlock()
+		// The panel clears its per-node device state when a node
+		// (re)authenticates, so force the next device report to
+		// re-send the current alive-IP snapshot even if unchanged.
+		s.wsAliveHash = ""
 		// Use nodeLog if available, otherwise core
 		if s.nodeLog != nil {
 			s.nodeLog.Info("ws connected")
@@ -640,17 +685,27 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 			nlog.Core().Warn("ws config validation failed, ignoring update", "error", err)
 			return
 		}
+		s.stateEpoch++
 		// Initialize nodeLog on first config
 		if s.nodeLog == nil {
 			s.nodeLog = nlog.ForNode(event.Config.Protocol, event.Config.ServerPort)
 		}
 		s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(event.Users)))
-		s.metricsMu.Lock()
-		s.lastConfig = event.Config
-		s.metricsMu.Unlock()
-		s.lastConfigHash = newConfigHash
 		s.applyRemoteOverrides(ctx, event.Config)
-		s.applyChanges(ctx, true, false)
+		// Commit lastConfig/lastConfigHash only once the kernel runs
+		// the new config; on failure the old hash stays, so the
+		// config is not silently swallowed (see configSyncPending).
+		if s.applyChanges(ctx, event.Config) {
+			s.metricsMu.Lock()
+			s.lastConfig = event.Config
+			s.metricsMu.Unlock()
+			s.lastConfigHash = newConfigHash
+			s.configSyncPending = false
+		} else {
+			nlog.Core().Warn("ws config apply failed, will retry via re-pull")
+			s.configSyncPending = true
+			s.pendingKernelSync = true
+		}
 
 	case controlplane.EventSyncUsers:
 		if event.Users == nil {
@@ -660,6 +715,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		if newHash == s.lastUserHash {
 			return
 		}
+		s.stateEpoch++
 		if s.nodeLog != nil {
 			s.nodeLog.Info(fmt.Sprintf("users updated, %d users", len(event.Users)))
 		}
@@ -669,6 +725,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		if len(event.DeltaUsers) == 0 {
 			return
 		}
+		s.stateEpoch++
 		if s.nodeLog != nil {
 			s.nodeLog.Info(fmt.Sprintf("users delta: %s, %d users", event.DeltaAction, len(event.DeltaUsers)))
 		}
@@ -687,22 +744,39 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 
 // pullViaAPIAsync fetches config/users from the panel API in a background
 // goroutine and sends the result to pullResults for the main goroutine to apply.
+//
+// Every exit path that does not deliver a result also clears
+// wsResyncPending: the flag means "a resync pull is owed or in flight",
+// and leaving it set after a skipped or failed pull would silently
+// disable all future requestWSResync calls (they no-op on the CAS)
+// while WS stays connected and no poll ticker runs.
 func (s *Service) pullViaAPIAsync(ctx context.Context) {
 	if !s.source.SupportsPolling() {
+		s.wsResyncPending.Store(false)
 		return
 	}
 	if !s.pullActive.CompareAndSwap(false, true) {
+		// A pull is already in flight and is fetching fresh state,
+		// which is all a resync asks for, so the request is absorbed
+		// by it. The flag must still be cleared here, not left to the
+		// in-flight pull: that pull may already have passed its own
+		// flag-clearing point (its error path stores the flag before
+		// the deferred pullActive release runs), in which case a flag
+		// set by this call would never be cleared by anyone.
 		nlog.Core().Debug("pull already in progress, skipping")
+		s.wsResyncPending.Store(false)
 		return
 	}
 	if s.pullBackoff.shouldSkip() {
 		nlog.Core().Debug("skipping pull due to backoff")
 		s.pullActive.Store(false)
+		s.wsResyncPending.Store(false)
 		return
 	}
 
 	currentConfigHash := s.lastConfigHash
 	certChanged := s.cert.CertRenewed()
+	epoch := s.stateEpoch
 
 	go func() {
 		defer s.pullActive.Store(false)
@@ -710,11 +784,12 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 		if err != nil {
 			nlog.Core().Error("poll control plane failed", "error", err)
 			s.pullBackoff.onFailure()
+			s.wsResyncPending.Store(false)
 			return
 		}
 		s.pullBackoff.onSuccess()
 
-		result := pullResult{certChanged: certChanged}
+		result := pullResult{certChanged: certChanged, epoch: epoch}
 		if snapshot.Config != nil {
 			result.config = snapshot.Config
 			result.configHash = computeConfigHash(snapshot.Config)
@@ -730,6 +805,9 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 		select {
 		case s.pullResults <- result:
 		case <-ctx.Done():
+			// The result will never be applied; settle the flag so a
+			// resync is not recorded as in flight forever.
+			s.wsResyncPending.Store(false)
 		}
 	}()
 }
@@ -737,6 +815,27 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 // applyPullResult processes the result of an async pullViaAPI on the main goroutine.
 func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	s.wsResyncPending.Store(false)
+
+	// Epoch guard: if a WS event applied users/config while this pull
+	// was in flight, the snapshot may predate that state even though
+	// its hashes merely "differ" from the current ones. Applying it
+	// would roll the service back with no later correction (polling
+	// is skipped while WS is connected). Discard it and fetch a
+	// fresh snapshot instead. A cert renewal captured by the
+	// discarded pull is still honored: CertRenewed is consume-on-read,
+	// so the fresh pull would not see it again — restart the kernel
+	// with the committed config and the new TLS material now.
+	if result.epoch != s.stateEpoch {
+		nlog.Core().Info("discarding stale pull result (state advanced during fetch), scheduling fresh pull",
+			"pull_epoch", result.epoch, "state_epoch", s.stateEpoch)
+		if result.certChanged && s.lastConfig != nil {
+			s.applyChanges(ctx, s.lastConfig)
+		}
+		s.pullViaAPIAsync(ctx)
+		return
+	}
+	s.stateEpoch++
+
 	configChanged := false
 
 	if result.certChanged {
@@ -744,21 +843,29 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		configChanged = true
 	}
 
+	// The pulled config is only a candidate until the kernel accepts
+	// it: lastConfig/lastConfigHash are committed after a successful
+	// apply, so a failed apply keeps the old hash and the config
+	// stays visibly "changed" for the retry pull (see
+	// configSyncPending). panelInSync records that the fetch itself
+	// found no config change (unchanged hash / 304), as opposed to a
+	// config that was fetched but dropped by validation below.
+	panelInSync := result.config == nil
+	var candidate *model.NodeSpec
+	var candidateHash string
 	if result.config != nil {
 		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), result.config, s.cert.TLSCert()); err != nil {
 			nlog.Core().Warn("runtime config validation failed", "error", err)
 			result.config = nil
 		} else {
 			configChanged = true
+			candidate = result.config
+			candidateHash = result.configHash
 			// Initialize or update node logger
 			if s.nodeLog == nil {
 				s.nodeLog = nlog.ForNode(result.config.Protocol, result.config.ServerPort)
 			}
 			s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(s.lastUsers)))
-			s.metricsMu.Lock()
-			s.lastConfig = result.config
-			s.metricsMu.Unlock()
-			s.lastConfigHash = result.configHash
 			if s.applyRemoteOverrides(ctx, result.config) {
 				configChanged = true
 			}
@@ -776,7 +883,32 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	}
 
 	if configChanged {
-		s.applyChanges(ctx, true, false)
+		target := s.lastConfig
+		if candidate != nil {
+			target = candidate
+		}
+		if s.applyChanges(ctx, target) {
+			if candidate != nil {
+				s.metricsMu.Lock()
+				s.lastConfig = candidate
+				s.metricsMu.Unlock()
+				s.lastConfigHash = candidateHash
+			}
+			s.configSyncPending = false
+		} else {
+			// Keep the old config/hash: the kernel does not run the
+			// candidate, and the hash gate must not be allowed to
+			// swallow it. The track tick re-pulls while the flag is
+			// set; user state that already landed is reconciled via
+			// pendingKernelSync.
+			nlog.Core().Warn("config apply failed, will retry via re-pull")
+			s.configSyncPending = true
+			s.pendingKernelSync = true
+		}
+	} else if panelInSync {
+		// The pull confirms the panel config matches lastConfigHash:
+		// any pending config retry has been overtaken and is moot.
+		s.configSyncPending = false
 	}
 }
 
@@ -1190,41 +1322,47 @@ func subtractUsers(base, delta []model.UserSpec) []model.UserSpec {
 	return out
 }
 
-// applyChanges applies config changes to the kernel. User-only changes are
-// handled by applyUserUpdate/applyUserDelta directly via the atomic user API.
-func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged bool) {
-	if !configChanged {
-		return
-	}
-
-	if s.lastConfig == nil || len(s.lastUsers) == 0 {
+// applyChanges applies the candidate config nc (with the current
+// service user set) to the kernel. User-only changes are handled by
+// applyUserUpdate/applyUserDelta directly via the atomic user API.
+//
+// It reports whether the kernel now runs nc (or there is nothing to
+// run). Callers commit nc into lastConfig/lastConfigHash only on a
+// true result: previously the commit happened before the apply and a
+// Reload + fallback Start double failure left the new hash recorded
+// while the kernel kept the old config, so no later poll or push
+// would ever retry it.
+func (s *Service) applyChanges(ctx context.Context, nc *model.NodeSpec) bool {
+	if nc == nil || len(s.lastUsers) == 0 {
 		if len(s.lastUsers) == 0 {
 			s.kernel.Stop()
 			s.appliedState.Users = nil
 		}
-		return
+		// Nothing to run (no config, or no users to serve yet): not
+		// a failure. The config is committed by the caller and takes
+		// effect when the kernel starts with the first user set.
+		return true
 	}
 
-	// If config changed, delegate to kernel.Reload. The kernel implementation
-	// decides whether to hot-swap users, reconstruct inbounds, or restart itself.
-	if configChanged && s.kernel.IsRunning() {
-		if err := s.kernel.Reload(s.lastConfig, s.lastUsers, s.cert.TLSCert()); err != nil {
+	// Delegate to kernel.Reload. The kernel implementation decides
+	// whether to hot-swap users, reconstruct inbounds, or restart itself.
+	if s.kernel.IsRunning() {
+		if err := s.kernel.Reload(nc, s.lastUsers, s.cert.TLSCert()); err != nil {
 			nlog.Core().Warn(fmt.Sprintf("reload failed, restarting: %v", err))
-			s.startKernel(s.lastConfig, s.lastUsers)
-		} else {
-			s.appliedState.Config = s.lastConfig
-			s.appliedState.Users = s.lastUsers
-			s.appliedState.TLS = s.cert.TLSCert()
-			// Reload pushes the full config + user set, so any
-			// pending full sync is satisfied as well.
-			s.pendingKernelSync = false
-			if s.nodeLog != nil {
-				s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(s.lastUsers)))
-			}
+			return s.startKernel(nc, s.lastUsers)
 		}
-	} else if !s.kernel.IsRunning() {
-		s.startKernel(s.lastConfig, s.lastUsers)
+		s.appliedState.Config = nc
+		s.appliedState.Users = s.lastUsers
+		s.appliedState.TLS = s.cert.TLSCert()
+		// Reload pushes the full config + user set, so any
+		// pending full sync is satisfied as well.
+		s.pendingKernelSync = false
+		if s.nodeLog != nil {
+			s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(s.lastUsers)))
+		}
+		return true
 	}
+	return s.startKernel(nc, s.lastUsers)
 }
 
 func (s *Service) trackAndEnforce(ctx context.Context) {
@@ -1265,8 +1403,28 @@ func (s *Service) trackAndEnforce(ctx context.Context) {
 		}
 	}
 
+	// Retry a failed config apply: lastConfigHash still holds the
+	// previous config, so a re-pull sees the panel config as changed
+	// and applyPullResult applies it again. The flag is deliberately
+	// not cleared here — applyPullResult clears it once the config
+	// lands (or turns out to be back in sync), and a backoff-skipped
+	// pull simply defers the retry to the next tick.
+	if s.configSyncPending {
+		s.pullViaAPIAsync(ctx)
+	}
+
 	if !s.kernel.IsRunning() {
-		return
+		// A pending full sync whose kernel is stopped can only be
+		// reconciled by starting the kernel from the landed state;
+		// returning here unconditionally (as before) meant an update
+		// that arrived during a kernel outage and failed its first
+		// start attempt was never retried by any timer.
+		if s.pendingKernelSync {
+			s.ensureRunning()
+		}
+		if !s.kernel.IsRunning() {
+			return
+		}
 	}
 
 	// Reconcile a pending full sync: service state landed while the
@@ -1349,6 +1507,53 @@ func (s *Service) trackAndEnforce(ctx context.Context) {
 	}
 }
 
+// newReportID returns a random UUID (v4) identifying one flushed batch
+// of traffic deltas.
+func newReportID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// crypto/rand failure is effectively unreachable; fall back to a
+		// time-based ID rather than sending no ID at all.
+		return fmt.Sprintf("report-%d", time.Now().UnixNano())
+	}
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // variant 10xx
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// reportBatchID returns the ID for the batch being flushed: the pending
+// ID if a previous batch is still in the retry cycle (its deltas were
+// restored after a failed send and are part of this flush), or a freshly
+// minted one for a genuinely new batch.
+func (s *Service) reportBatchID() string {
+	s.reportMu.Lock()
+	defer s.reportMu.Unlock()
+	if s.pendingReportID == "" {
+		s.pendingReportID = newReportID()
+	}
+	return s.pendingReportID
+}
+
+// confirmReportSent records a successful report: the batch ID is
+// retired (the next flush mints a new one) and aliveHash becomes the
+// REST consumer's last-sent alive-IP snapshot hash.
+func (s *Service) confirmReportSent(id, aliveHash string) {
+	s.reportMu.Lock()
+	defer s.reportMu.Unlock()
+	if s.pendingReportID == id {
+		s.pendingReportID = ""
+	}
+	s.restAliveHash = aliveHash
+}
+
+// restSentAliveHash returns the alive-IP snapshot hash last confirmed
+// sent in a REST report.
+func (s *Service) restSentAliveHash() string {
+	s.reportMu.Lock()
+	defer s.reportMu.Unlock()
+	return s.restAliveHash
+}
+
 // pushReportAsync sends the report in a background goroutine so the select
 // loop is never blocked by slow HTTP. Only one push runs at a time.
 func (s *Service) pushReportAsync() {
@@ -1366,7 +1571,15 @@ func (s *Service) pushReportAsync() {
 	}
 
 	traffic := s.tracker.FlushTraffic()
-	aliveIPs := s.tracker.FlushAliveIPs()
+	// Alive IPs are a snapshot, not deltas: peek without consuming and
+	// include them only when they changed since the last REST report
+	// this service confirmed. On failure nothing is restored and the
+	// hash is not advanced, so the next cycle re-sends the snapshot.
+	aliveIPs, aliveHash := s.tracker.PeekAliveIPs()
+	if aliveHash == s.restSentAliveHash() {
+		aliveIPs = nil
+	}
+	reportID := s.reportBatchID()
 	online := s.tracker.CurrentOnline()
 	status := monitor.Collect()
 	metrics := s.buildMetrics(status)
@@ -1374,17 +1587,17 @@ func (s *Service) pushReportAsync() {
 
 	go func() {
 		defer s.pushActive.Store(false)
-		if err := s.sink.Report(controlplane.ReportPayload{Traffic: traffic, Alive: aliveIPs, Online: online, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics}); err != nil {
+		if err := s.sink.Report(controlplane.ReportPayload{Traffic: traffic, Alive: aliveIPs, Online: online, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics, ReportID: reportID}); err != nil {
 			nlog.Core().Warn("failed to push report", "error", err)
 			if len(traffic) > 0 {
 				s.tracker.RestoreTraffic(traffic)
 			}
-			if len(aliveIPs) > 0 {
-				s.tracker.RestoreAliveIPs(aliveIPs)
-			}
+			// The batch ID stays pending, so the retry that re-sends
+			// the restored deltas carries the same report_id.
 			s.pushBackoff.onFailure()
 			return
 		}
+		s.confirmReportSent(reportID, aliveHash)
 		s.pushBackoff.onSuccess()
 		nlog.ReportPushed(len(traffic), len(online))
 	}()
@@ -1395,16 +1608,32 @@ func (s *Service) pushReportSync() {
 	if !s.sink.SupportsReporting() {
 		return
 	}
+	// Final harvest: fold the kernel's latest cumulative counters into
+	// the tracker first, mirroring the track tick, so traffic accrued
+	// since the last tick is part of the final report instead of being
+	// lost with the process. The run-loop context is already cancelled
+	// at this point, so harvest with a fresh one.
+	if s.kernel.IsRunning() {
+		if traffic, aliveIPs, connCount, err := s.kernel.GetUserTraffic(context.Background()); err == nil {
+			s.tracker.Process(traffic, aliveIPs, connCount)
+		} else {
+			nlog.Core().Debug("final traffic harvest failed", "error", err)
+		}
+	}
 	traffic := s.tracker.FlushTraffic()
-	aliveIPs := s.tracker.FlushAliveIPs()
+	// Final report always carries the current alive-IP snapshot.
+	aliveIPs, aliveHash := s.tracker.PeekAliveIPs()
+	reportID := s.reportBatchID()
 	online := s.tracker.CurrentOnline()
 	status := monitor.Collect()
 	metrics := s.buildMetrics(status)
 	metrics["kernel_status"] = s.kernel.IsRunning()
 
-	if err := s.sink.Report(controlplane.ReportPayload{Traffic: traffic, Alive: aliveIPs, Online: online, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics}); err != nil {
+	if err := s.sink.Report(controlplane.ReportPayload{Traffic: traffic, Alive: aliveIPs, Online: online, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics, ReportID: reportID}); err != nil {
 		nlog.Core().Warn("failed to push final report", "error", err)
+		return
 	}
+	s.confirmReportSent(reportID, aliveHash)
 }
 
 // buildMetrics aggregates node-level metrics to be reported to the panel.
@@ -1518,52 +1747,31 @@ func computeUserHash(users []model.UserSpec) string {
 
 // ─── Device management ──────────────────────────────────────────────────
 
-// deviceReportSender is the WS device-report signature: failure returns
-// a non-nil error instead of being silently dropped. (The same applies
-// to SendDeviceReportForNode on the panel WSClient itself; the service
-// only ever reports for its own node, so it uses SendDeviceReport — the
-// machine layer tags node_id internally in its own push client.)
-type deviceReportSender interface {
-	SendDeviceReport(devices map[int][]string) error
-}
-
-// restoreDeviceSnapshot puts a flushed snapshot back into the tracker so
-// the next flush re-sends it (the same Restore pattern pushReportAsync
-// uses for REST reports).
-func (s *Service) restoreDeviceSnapshot(devices map[int][]string) {
-	if len(devices) > 0 {
-		s.tracker.RestoreAliveIPs(devices)
-	}
-}
-
-// sendDevicesVia sends one flushed snapshot through the new error-returning
-// sender. On failure the flushed data is restored into the tracker, so
-// the next flush re-sends it instead of losing the snapshot.
-func (s *Service) sendDevicesVia(sender deviceReportSender, devices map[int][]string) error {
-	if err := sender.SendDeviceReport(devices); err != nil {
-		nlog.Core().Warn("device snapshot send failed, restoring for retry", "error", err)
-		s.restoreDeviceSnapshot(devices)
-		return err
-	}
-	nlog.Core().Debug("device snapshot sent", "users", len(devices))
-	return nil
-}
-
-// sendDeviceBatch reports local device snapshot to panel via WS.
+// sendDeviceBatch reports the local device snapshot to the panel via WS.
+//
+// The snapshot is peeked from the tracker, not flushed: this consumer
+// tracks the last hash it confirmed queued in s.wsAliveHash and skips
+// unchanged snapshots. On failure the hash is not advanced, so the next
+// tick re-sends the same snapshot — no restore step is needed (unlike
+// traffic deltas, a snapshot is still fully available on re-peek).
+// handleWSStatus resets wsAliveHash on (re)connect because the panel
+// clears its per-node device state when a node re-authenticates.
 func (s *Service) sendDeviceBatch() {
 	if s.wsClient == nil || !s.wsClient.IsConnected() {
 		return
 	}
 
-	devices := s.tracker.FlushAliveIPs()
-	// FlushAliveIPs returns nil if no changes since last flush
-	if devices == nil {
+	devices, hash := s.tracker.PeekAliveIPs()
+	if hash == s.wsAliveHash {
 		nlog.Core().Debug("device snapshot unchanged, skipping")
 		return
 	}
-	// sendDevicesVia restores the snapshot into the tracker on failure,
-	// so the next flush re-sends it instead of losing the increment.
-	_ = s.sendDevicesVia(s.wsClient, devices)
+	if err := s.wsClient.SendDeviceReport(devices); err != nil {
+		nlog.Core().Warn("device snapshot send failed, will retry next tick", "error", err)
+		return
+	}
+	s.wsAliveHash = hash
+	nlog.Core().Debug("device snapshot sent", "users", len(devices))
 }
 
 // reportDevices periodically reports device snapshot to panel.

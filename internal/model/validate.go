@@ -39,6 +39,24 @@ func ValidateNodeSpec(n *NodeSpec, kcfg config.KernelConfig) error {
 	if err := validateTransportKernel(n.Network, kernelType); err != nil {
 		return err
 	}
+	if err := validateRealitySettings(n); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateRealitySettings rejects Reality nodes (TLS mode 2) that are
+// missing the private key the kernels copy into their reality settings.
+// Without this check the misconfiguration only surfaces later as an
+// opaque kernel start failure with nothing pointing at the panel field.
+func validateRealitySettings(n *NodeSpec) error {
+	if n.TLS != 2 {
+		return nil
+	}
+	pk, _ := n.TLSSettings["private_key"].(string)
+	if strings.TrimSpace(pk) == "" {
+		return fmt.Errorf("tls_settings.private_key is required when TLS mode is Reality (tls=2)")
+	}
 	return nil
 }
 

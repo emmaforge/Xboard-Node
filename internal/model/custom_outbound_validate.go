@@ -156,6 +156,61 @@ func validateOutboundSettings(index int, protocol, kernelType string, settings m
 	if err := validateFlatRequiredFields(index, protocol, kernelType, settings); err != nil {
 		return err
 	}
+	if protocol == "wireguard" {
+		if err := validateWireGuardPeerEndpoints(index, settings); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateWireGuardPeerEndpoints checks the host:port shape of every
+// wireguard peer endpoint. The sing-box converter splits the endpoint
+// with net.SplitHostPort and silently falls back to port 0 when the
+// port is not numeric, so a malformed endpoint must be rejected here
+// instead of surfacing later as a dead peer with no pointer to the cause.
+func validateWireGuardPeerEndpoints(index int, settings map[string]any) error {
+	raw, ok := settings["peers"]
+	if !ok {
+		return nil
+	}
+	var peers []any
+	switch v := raw.(type) {
+	case []any:
+		peers = v
+	case []map[string]any:
+		peers = make([]any, len(v))
+		for i := range v {
+			peers[i] = v[i]
+		}
+	default:
+		return fmt.Errorf("custom_outbounds[%d].settings.peers must be a list", index)
+	}
+	for j, p := range peers {
+		peer, ok := p.(map[string]any)
+		if !ok {
+			return fmt.Errorf("custom_outbounds[%d].settings.peers[%d] must be an object", index, j)
+		}
+		rawEndpoint, ok := peer["endpoint"]
+		if !ok {
+			continue
+		}
+		endpoint, ok := rawEndpoint.(string)
+		if !ok || strings.TrimSpace(endpoint) == "" {
+			return fmt.Errorf("custom_outbounds[%d].settings.peers[%d].endpoint must be a non-empty host:port string", index, j)
+		}
+		endpoint = strings.TrimSpace(endpoint)
+		host, portStr, err := net.SplitHostPort(endpoint)
+		if err != nil {
+			return fmt.Errorf("custom_outbounds[%d].settings.peers[%d].endpoint %q is not a valid host:port: %w", index, j, endpoint, err)
+		}
+		if strings.TrimSpace(host) == "" {
+			return fmt.Errorf("custom_outbounds[%d].settings.peers[%d].endpoint %q has an empty host", index, j, endpoint)
+		}
+		if _, err := asPort(portStr); err != nil {
+			return fmt.Errorf("custom_outbounds[%d].settings.peers[%d].endpoint port %w", index, j, err)
+		}
+	}
 	return nil
 }
 

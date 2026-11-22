@@ -909,57 +909,47 @@ func TestApplyRemoteOverridesLegacyTriggersReconfigure(t *testing.T) {
 	})
 }
 
-// Item 3: with the new error-returning SendDeviceReport signature, a
-// failed send restores the flushed snapshot for the next flush; a
-// successful send restores nothing.
-func TestSendDevicesViaRestoresOnFailure(t *testing.T) {
-	s := newTestService(&fakeKernel{running: true})
-	devices := map[int][]string{1: {"1.1.1.1", "2.2.2.2"}}
-
-	failing := &fakeDeviceSender{err: errors.New("ws write failed")}
-	if err := s.sendDevicesVia(failing, devices); err == nil {
-		t.Fatal("expected error from failing sender")
-	}
-	if got := failing.got; len(got) != 1 || len(got[1]) != 2 {
-		t.Fatalf("sender got %#v, want the flushed snapshot", got)
-	}
-	flushed := s.tracker.FlushAliveIPs()
-	if len(flushed) != 1 || len(flushed[1]) != 2 {
-		t.Fatalf("FlushAliveIPs after failed send = %#v, want restored snapshot", flushed)
-	}
-
-	okSender := &fakeDeviceSender{}
-	if err := s.sendDevicesVia(okSender, devices); err != nil {
-		t.Fatalf("expected nil error, got %v", err)
-	}
-	if flushed := s.tracker.FlushAliveIPs(); flushed != nil {
-		t.Fatalf("FlushAliveIPs after successful send = %#v, want nil (nothing restored)", flushed)
-	}
-}
-
-// Item 3 (direct path): sendDeviceBatch now calls the error-returning
-// PushClient.SendDeviceReport directly (the reflection bridge was deleted
-// once the interface itself carried the error signature). A failed send
-// restores the flushed snapshot for the next flush.
-func TestSendDeviceBatchRestoresOnFailure(t *testing.T) {
+// Peek-semantics device reporting: sendDeviceBatch peeks the tracker
+// snapshot and tracks the last hash it confirmed sent. A failed send
+// does not advance the hash, so the next tick retries the same
+// snapshot; a successful send advances it, so an unchanged snapshot is
+// skipped afterwards.
+func TestSendDeviceBatchRetriesAfterFailure(t *testing.T) {
 	k := &fakeKernel{running: true}
 	s := newTestService(k)
+	s.tracker.Process(nil, map[int]map[string]bool{1: {"1.1.1.1": true, "2.2.2.2": true}}, 2)
+
 	failing := &fakePushClient{name: "failing", connected: true, sendErr: errors.New("ws write failed")}
 	s.wsClient = failing
-	s.tracker.RestoreAliveIPs(map[int][]string{1: {"1.1.1.1"}})
 
 	s.sendDeviceBatch()
-
 	if failing.deviceReportCalls != 1 {
 		t.Fatalf("deviceReportCalls = %d, want 1", failing.deviceReportCalls)
 	}
-	if flushed := s.tracker.FlushAliveIPs(); len(flushed) != 1 || len(flushed[1]) != 1 {
-		t.Fatalf("FlushAliveIPs after failed send = %#v, want restored snapshot", flushed)
+	// Hash not advanced on failure: the next tick retries.
+	s.sendDeviceBatch()
+	if failing.deviceReportCalls != 2 {
+		t.Fatalf("deviceReportCalls after retry = %d, want 2", failing.deviceReportCalls)
+	}
+
+	okClient := &fakePushClient{name: "ok", connected: true}
+	s.wsClient = okClient
+	s.sendDeviceBatch()
+	if okClient.deviceReportCalls != 1 {
+		t.Fatalf("deviceReportCalls = %d, want 1", okClient.deviceReportCalls)
+	}
+	if got := okClient.lastDevices; len(got) != 1 || len(got[1]) != 2 {
+		t.Fatalf("client devices = %#v, want the peeked snapshot", got)
+	}
+	// Hash advanced on success: an unchanged snapshot is skipped.
+	s.sendDeviceBatch()
+	if okClient.deviceReportCalls != 1 {
+		t.Fatalf("deviceReportCalls after unchanged snapshot = %d, want 1 (skipped)", okClient.deviceReportCalls)
 	}
 }
 
-// Item 3 (direct path): sendDeviceBatch sends the flushed snapshot
-// directly through the error-returning PushClient without restoring it.
+// sendDeviceBatch sends the peeked snapshot directly through the
+// error-returning PushClient (no sink involvement).
 func TestSendDeviceBatchSendsDirectly(t *testing.T) {
 	k := &fakeKernel{running: true}
 	s := newTestService(k)
@@ -967,7 +957,7 @@ func TestSendDeviceBatchSendsDirectly(t *testing.T) {
 	s.wsClient = oldClient
 	sink := &fakeSink{}
 	s.sink = sink
-	s.tracker.RestoreAliveIPs(map[int][]string{1: {"1.1.1.1"}})
+	s.tracker.Process(nil, map[int]map[string]bool{1: {"1.1.1.1": true}}, 1)
 
 	s.sendDeviceBatch()
 
@@ -975,12 +965,114 @@ func TestSendDeviceBatchSendsDirectly(t *testing.T) {
 		t.Fatalf("deviceReportCalls = %d, want 1", oldClient.deviceReportCalls)
 	}
 	if len(oldClient.lastDevices) != 1 || len(oldClient.lastDevices[1]) != 1 {
-		t.Fatalf("client devices = %#v, want flushed snapshot", oldClient.lastDevices)
+		t.Fatalf("client devices = %#v, want peeked snapshot", oldClient.lastDevices)
 	}
 	if sink.reportDevicesCalls != 0 {
 		t.Fatalf("reportDevicesCalls = %d, want 0 (direct path handled it)", sink.reportDevicesCalls)
 	}
-	if flushed := s.tracker.FlushAliveIPs(); flushed != nil {
-		t.Fatalf("FlushAliveIPs after successful send = %#v, want nil (nothing restored)", flushed)
+}
+
+// After a WS (re)connect the panel has cleared its per-node device
+// state, so handleWSStatus resets the consumer's last-sent hash and
+// the next device tick re-sends the unchanged snapshot.
+func TestSendDeviceBatchResendsAfterReconnect(t *testing.T) {
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	s.source = &fakeSource{}
+	client := &fakePushClient{name: "ok", connected: true}
+	s.wsClient = client
+	s.tracker.Process(nil, map[int]map[string]bool{1: {"1.1.1.1": true}}, 1)
+
+	s.sendDeviceBatch()
+	if client.deviceReportCalls != 1 {
+		t.Fatalf("deviceReportCalls = %d, want 1", client.deviceReportCalls)
+	}
+
+	s.handleWSStatus(context.Background(), controlplane.StatusChange{Connected: true})
+
+	s.sendDeviceBatch()
+	if client.deviceReportCalls != 2 {
+		t.Fatalf("deviceReportCalls after reconnect = %d, want 2 (snapshot re-sent)", client.deviceReportCalls)
+	}
+}
+
+// recordingSink captures every Report payload and can be told to fail.
+type recordingSink struct {
+	fakeSink
+	err     error
+	reports []controlplane.ReportPayload
+}
+
+func (r *recordingSink) Report(p controlplane.ReportPayload) error {
+	r.reports = append(r.reports, p)
+	return r.err
+}
+
+// The shutdown report must harvest the kernel's latest cumulative
+// counters first: traffic accrued since the last track tick used to be
+// lost because pushReportSync only flushed what earlier ticks had
+// already processed.
+func TestPushReportSyncHarvestsFinalTraffic(t *testing.T) {
+	k := &fakeKernel{
+		running:      true,
+		traffic:      map[int][2]int64{7: {100, 200}},
+		trafficAlive: map[int]map[string]bool{7: {"9.9.9.9": true}},
+	}
+	s := newTestService(k)
+	s.source = &fakeSource{}
+	sink := &recordingSink{}
+	s.sink = sink
+
+	s.pushReportSync()
+
+	if len(sink.reports) != 1 {
+		t.Fatalf("reports = %d, want 1", len(sink.reports))
+	}
+	got := sink.reports[0]
+	if got.Traffic[7] != [2]int64{100, 200} {
+		t.Fatalf("final report traffic = %v, want user 7 {100 200} from the shutdown harvest", got.Traffic)
+	}
+	if len(got.Alive[7]) != 1 || got.Alive[7][0] != "9.9.9.9" {
+		t.Fatalf("final report alive = %v, want user 7 with 9.9.9.9", got.Alive)
+	}
+	if got.ReportID == "" {
+		t.Fatal("final report carries no report_id")
+	}
+}
+
+// A failed report keeps its batch ID, so the re-sent batch (restored
+// deltas included) carries the same report_id; only a confirmed send
+// retires the ID and lets the next batch mint a fresh one.
+func TestPushReportSyncReusesBatchIDAfterFailure(t *testing.T) {
+	k := &fakeKernel{running: true, traffic: map[int][2]int64{7: {100, 200}}}
+	s := newTestService(k)
+	s.source = &fakeSource{}
+	sink := &recordingSink{err: errors.New("panel unreachable")}
+	s.sink = sink
+
+	s.pushReportSync() // fails; batch ID must stay pending
+	if len(sink.reports) != 1 {
+		t.Fatalf("reports = %d, want 1", len(sink.reports))
+	}
+	firstID := sink.reports[0].ReportID
+	if firstID == "" {
+		t.Fatal("first report carries no report_id")
+	}
+
+	sink.err = nil
+	s.pushReportSync() // retry of the same batch lineage
+	if len(sink.reports) != 2 {
+		t.Fatalf("reports = %d, want 2", len(sink.reports))
+	}
+	if sink.reports[1].ReportID != firstID {
+		t.Fatalf("retry report_id = %q, want the failed batch's ID %q", sink.reports[1].ReportID, firstID)
+	}
+
+	s.pushReportSync() // genuinely new batch after a confirmed send
+	if len(sink.reports) != 3 {
+		t.Fatalf("reports = %d, want 3", len(sink.reports))
+	}
+	if sink.reports[2].ReportID == "" || sink.reports[2].ReportID == firstID {
+		t.Fatalf("new batch report_id = %q, want a fresh ID distinct from %q", sink.reports[2].ReportID, firstID)
 	}
 }

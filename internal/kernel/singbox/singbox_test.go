@@ -37,8 +37,6 @@ func TestSingBoxCapabilities(t *testing.T) {
 	}
 }
 
-
-
 type testConn struct {
 	closed bool
 	reads  [][]byte
@@ -61,11 +59,11 @@ func (c *testConn) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-func (c *testConn) Close() error { c.closed = true; return nil }
-func (c *testConn) LocalAddr() net.Addr { return &net.TCPAddr{} }
-func (c *testConn) RemoteAddr() net.Addr { return &net.TCPAddr{} }
-func (c *testConn) SetDeadline(time.Time) error { return nil }
-func (c *testConn) SetReadDeadline(time.Time) error { return nil }
+func (c *testConn) Close() error                     { c.closed = true; return nil }
+func (c *testConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (c *testConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (c *testConn) SetDeadline(time.Time) error      { return nil }
+func (c *testConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *testConn) SetWriteDeadline(time.Time) error { return nil }
 
 func testInboundContext(uuid, ip string) adapter.InboundContext {
@@ -262,5 +260,33 @@ func TestConnTrackerCloseByUUIDClosesUDPPacketConns(t *testing.T) {
 	}
 	if !base.closed {
 		t.Fatal("expected UDP packet connection to be closed")
+	}
+}
+
+func TestConnTrackerSeedCumulativePreservesTotals(t *testing.T) {
+	// Simulate an old instance whose counters were harvested at Start:
+	// the replacement tracker must continue from those totals so the
+	// service's cumulative-delta computation neither loses the accrued
+	// traffic nor sees a counter reset.
+	oldTracker := NewConnTracker(0)
+	oldTracker.SeedCumulative(map[int][2]int64{1: {100, 200}, 2: {0, 30}})
+
+	harvested, _, _ := oldTracker.GetUserTraffic()
+	if harvested[1] != [2]int64{100, 200} || harvested[2] != [2]int64{0, 30} {
+		t.Fatalf("harvested = %v, want user1 {100 200} and user2 {0 30}", harvested)
+	}
+
+	newTracker := NewConnTracker(0)
+	newTracker.SeedCumulative(harvested)
+	got, _, _ := newTracker.GetUserTraffic()
+	if got[1] != [2]int64{100, 200} || got[2] != [2]int64{0, 30} {
+		t.Fatalf("new tracker totals = %v, want the seeded totals preserved", got)
+	}
+
+	// Seeding is additive and never rewinds a direction.
+	newTracker.SeedCumulative(map[int][2]int64{1: {5, 5}})
+	got, _, _ = newTracker.GetUserTraffic()
+	if got[1] != [2]int64{105, 205} {
+		t.Fatalf("after second seed, user1 = %v, want {105 205}", got[1])
 	}
 }

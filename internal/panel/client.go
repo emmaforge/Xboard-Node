@@ -105,12 +105,21 @@ func (c *Client) Handshake() (*HandshakeResponse, error) {
 // Report sends consolidated traffic + alive + status data to the panel.
 // The optional metrics map allows the node to submit richer telemetry
 // (active connections, per-core CPU, GC stats, limiter hits, etc.)
-// without changing the core schema of status.
+// without changing the core schema of status. reportID, when non-empty,
+// is sent as "report_id": it identifies the flushed traffic batch so a
+// panel that dedupes on it can avoid double-counting a retried batch
+// whose original response was lost; panels that do not know the field
+// ignore it.
 func (c *Client) Report(traffic map[int][2]int64, alive map[int][]string, online map[int]int,
 	cpu float64, mem, swap, disk [2]uint64,
 	metrics map[string]interface{},
+	reportID string,
 ) error {
 	payload := make(map[string]interface{})
+
+	if reportID != "" {
+		payload["report_id"] = reportID
+	}
 
 	if len(traffic) > 0 {
 		t := trafficMapPool.Get().(map[string][2]int64)

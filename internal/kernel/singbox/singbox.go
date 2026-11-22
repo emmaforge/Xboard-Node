@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	box "github.com/sagernet/sing-box"
@@ -66,6 +68,14 @@ type SingBox struct {
 	// trackerRegistered prevents duplicate AppendTracker calls on the same
 	// Router instance during Reload. Reset to false on full restart.
 	trackerRegistered bool
+
+	// userNameAliases maps non-UUID inbound usernames to the owning
+	// user's UUID. Only naive produces such names: its inbound username
+	// is the decimal user ID (see buildNaive), while the service-layer
+	// limit lookups and CloseUserConnections are keyed by UUID. The map
+	// is rebuilt whenever the user set is (re)applied; it is nil for
+	// every other protocol, where the inbound name already is the UUID.
+	userNameAliases atomic.Pointer[map[string]string]
 }
 
 func New(cfg config.KernelConfig) *SingBox {
@@ -98,16 +108,14 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// The kernel interface promises that calling Start on an
-	// already-running kernel stops the old instance first. Creating the
-	// new instance before stopping the old one let the new listener
-	// fail with EADDRINUSE on the still-bound port, so stop the old
-	// instance (listeners closed, then drain, then hard close) before
-	// building the replacement.
-	if s.box != nil {
-		s.stop()
+	if err := validateSingboxTransport(nodeConfig); err != nil {
+		return err
 	}
 
+	// Build and parse the replacement configuration BEFORE touching the
+	// running instance: a parse-level bad config (bad transport, bad TLS
+	// material, unknown option field) is rejected here while the old
+	// instance keeps serving, instead of destroying a healthy node.
 	cfgMap := buildConfig(s.cfg, nodeConfig, users, tls)
 	data, err := json.Marshal(cfgMap)
 	if err != nil {
@@ -123,6 +131,16 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	if err != nil {
 		cancel()
 		return fmt.Errorf("parse sing-box options: %w", err)
+	}
+
+	// The kernel interface promises that calling Start on an
+	// already-running kernel stops the old instance first. Creating the
+	// new instance before stopping the old one let the new listener
+	// fail with EADDRINUSE on the still-bound port, so stop the old
+	// instance (listeners closed, then drain, then hard close) before
+	// creating the replacement.
+	if s.box != nil {
+		s.stop()
 	}
 
 	instance, err := box.New(box.Options{
@@ -148,14 +166,26 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	s.nodeConfig = nodeConfig
 	s.tls = tls
 
-	// Fresh tracker on full restart.
-	s.connTracker = NewConnTracker(0)
-	s.connTracker.SetUserMap(buildUserMap(users))
+	// Fresh tracker on full restart — but fold the old tracker's final
+	// cumulative counters into it first. The old box has been stopped
+	// (and drained) by this point, so its counters are final. Without
+	// this, the service's delta computation loses all traffic accrued
+	// since its last tick and the restarted-from-zero counters trip
+	// its counter-reset inference.
+	newTracker := NewConnTracker(0)
+	if old := s.connTracker; old != nil {
+		if cum, _, _ := old.GetUserTraffic(); len(cum) > 0 {
+			newTracker.SeedCumulative(cum)
+		}
+	}
+	s.connTracker = newTracker
+	s.connTracker.SetUserMap(buildUserMap(users, nodeConfig))
+	s.refreshUserNameAliasesLocked(nodeConfig, users)
 	if s.speedLimitFunc != nil {
-		s.connTracker.SetSpeedLimitFunc(s.speedLimitFunc)
+		s.connTracker.SetSpeedLimitFunc(s.trackerSpeedLimitFunc())
 	}
 	if s.deviceLimitFunc != nil {
-		s.connTracker.SetDeviceLimitFunc(s.deviceLimitFunc)
+		s.connTracker.SetDeviceLimitFunc(s.trackerDeviceLimitFunc())
 	}
 	if s.deviceLimitRejectedFunc != nil {
 		s.connTracker.SetDeviceLimitRejectedFunc(s.deviceLimitRejectedFunc)
@@ -179,6 +209,10 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		return fmt.Errorf("not running")
 	}
 
+	if err := validateSingboxTransport(nodeConfig); err != nil {
+		return err
+	}
+
 	cfgMap := buildConfig(s.cfg, nodeConfig, users, tls)
 	data, err := json.Marshal(cfgMap)
 	if err != nil {
@@ -198,6 +232,21 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 	router := service.FromContext[adapter.Router](s.ctx)
 	if router == nil {
 		return fmt.Errorf("router not available")
+	}
+
+	// Previous configuration's inbounds, built lazily on the first
+	// recreate failure so a failed recreate can restore the old inbound
+	// instead of leaving the node with no listener. s.nodeConfig,
+	// s.users and s.tls still hold the previous state here (they are
+	// only assigned at the end of a successful Reload).
+	var prevByTag map[string]option.Inbound
+	prevLoaded := false
+	prevInbounds := func() map[string]option.Inbound {
+		if !prevLoaded {
+			prevLoaded = true
+			prevByTag = oldInboundOptions(s.cfg, s.nodeConfig, s.users, s.tls, s.ctx)
+		}
+		return prevByTag
 	}
 
 	// Update routing rules. A failure here must be reported, not merely
@@ -283,18 +332,44 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		// im.Create() cannot atomically swap a TCP listener — it tries to start the
 		// new socket before the old one is closed, causing "address already in use".
 		// The brief listen gap (< 1 ms) is far less disruptive than a full restart.
-		_ = im.Remove(tag) // ignore error when tag doesn't exist yet
+		// If the create fails, recreateInbound restores the previous inbound.
 		logger := nopFactory.NewLogger(fmt.Sprintf("inbound/%s[%s]", inb.Type, tag))
-		if err := im.Create(s.ctx, router, logger, tag, inb.Type, inb.Options); err != nil {
+		if err := recreateInbound(s.ctx, im, router, logger, prevInbounds(), tag, inb.Type, inb.Options); err != nil {
 			return fmt.Errorf("recreate inbound %s: %w", tag, err)
+		}
+	}
+
+	// Remove inbounds that are absent from the new configuration. The
+	// loop above only adds/updates the new set, so a protocol change
+	// (the tag is protocol-derived) used to leave the old inbound
+	// listening forever with its user set frozen at the moment of the
+	// change — later removals, bans and UUID rotations never reached
+	// it (ghost inbound).
+	// (Skipped when the new config has no inbounds at all — an unknown
+	// protocol makes buildInbound return nil — so a bad push cannot
+	// strip a running node of every listener.)
+	if len(opts.Inbounds) > 0 {
+		newTags := make(map[string]bool, len(opts.Inbounds))
+		for _, inb := range opts.Inbounds {
+			newTags[inb.Tag] = true
+		}
+		for _, existing := range im.Inbounds() {
+			if !newTags[existing.Tag()] {
+				if err := im.Remove(existing.Tag()); err != nil {
+					nlog.Core().Warn("sing-box: failed to remove stale inbound absent from new config", "tag", existing.Tag(), "error", err)
+				} else {
+					nlog.Core().Info("sing-box: removed stale inbound absent from new config", "tag", existing.Tag())
+				}
+			}
 		}
 	}
 
 	// Trackers remain registered on the Router (which survives ReloadUsers).
 	// Only update the user map — do NOT re-register or traffic is double-counted.
 	if s.connTracker != nil {
-		s.connTracker.SetUserMap(buildUserMap(users))
+		s.connTracker.SetUserMap(buildUserMap(users, nodeConfig))
 	}
+	s.refreshUserNameAliasesLocked(nodeConfig, users)
 
 	nlog.Core().Debug("sing-box reloaded", "users", len(users))
 	s.users = users
@@ -374,13 +449,65 @@ func (s *SingBox) connTrackerSafe() *ConnTracker {
 	return ct
 }
 
+// refreshUserNameAliasesLocked rebuilds the inbound-username → UUID
+// alias table for the given node config and user set. Must be called
+// with s.mu held, wherever the user set is (re)applied.
+func (s *SingBox) refreshUserNameAliasesLocked(nc *model.NodeSpec, users []model.UserSpec) {
+	if nc == nil || nc.Protocol != "naive" {
+		s.userNameAliases.Store(nil)
+		return
+	}
+	m := make(map[string]string, len(users))
+	for _, u := range users {
+		m[strconv.Itoa(u.ID)] = u.UUID
+	}
+	s.userNameAliases.Store(&m)
+}
+
+// canonicalUserName translates an inbound username to the user's UUID
+// for UUID-keyed lookups. Names that already are UUIDs (every protocol
+// except naive) pass through unchanged.
+func (s *SingBox) canonicalUserName(name string) string {
+	if p := s.userNameAliases.Load(); p != nil {
+		if uuid, ok := (*p)[name]; ok {
+			return uuid
+		}
+	}
+	return name
+}
+
+// trackerSpeedLimitFunc wraps the injected speed-limit lookup so the
+// ConnTracker, which only sees raw inbound usernames, resolves naive
+// ID-string names to UUIDs before the UUID-keyed lookup runs.
+func (s *SingBox) trackerSpeedLimitFunc() func(string) *rate.Limiter {
+	fn := s.speedLimitFunc
+	if fn == nil {
+		return nil
+	}
+	return func(name string) *rate.Limiter {
+		return fn(s.canonicalUserName(name))
+	}
+}
+
+// trackerDeviceLimitFunc is trackerSpeedLimitFunc for the device-limit
+// lookup.
+func (s *SingBox) trackerDeviceLimitFunc() func(string) (int, bool) {
+	fn := s.deviceLimitFunc
+	if fn == nil {
+		return nil
+	}
+	return func(name string) (int, bool) {
+		return fn(s.canonicalUserName(name))
+	}
+}
+
 // SetSpeedLimitFunc configures per-user bandwidth throttling.
 func (s *SingBox) SetSpeedLimitFunc(fn func(uuid string) *rate.Limiter) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.speedLimitFunc = fn
 	if s.connTracker != nil {
-		s.connTracker.SetSpeedLimitFunc(fn)
+		s.connTracker.SetSpeedLimitFunc(s.trackerSpeedLimitFunc())
 	}
 }
 
@@ -391,7 +518,7 @@ func (s *SingBox) SetDeviceLimitFunc(fn func(uuid string) (int, bool)) {
 	defer s.mu.Unlock()
 	s.deviceLimitFunc = fn
 	if s.connTracker != nil {
-		s.connTracker.SetDeviceLimitFunc(fn)
+		s.connTracker.SetDeviceLimitFunc(s.trackerDeviceLimitFunc())
 	}
 }
 
@@ -502,8 +629,9 @@ func (s *SingBox) UpdateUsers(users []model.UserSpec) (added, removed int, err e
 	if added == 0 && removed == 0 {
 		// Only limits may have changed — update tracker map.
 		if s.connTracker != nil {
-			s.connTracker.SetUserMap(buildUserMap(users))
+			s.connTracker.SetUserMap(buildUserMap(users, s.nodeConfig))
 		}
+		s.refreshUserNameAliasesLocked(s.nodeConfig, users)
 		s.users = users
 		return 0, 0, nil
 	}
@@ -540,6 +668,19 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 	}
 
 	nopFactory := singLog.NewNOPFactory()
+
+	// Previous configuration's inbounds, built lazily on the first
+	// recreate failure (see Reload). s.users still holds the pre-update
+	// user set here; callers assign the new set only after success.
+	var prevByTag map[string]option.Inbound
+	prevLoaded := false
+	prevInbounds := func() map[string]option.Inbound {
+		if !prevLoaded {
+			prevLoaded = true
+			prevByTag = oldInboundOptions(s.cfg, s.nodeConfig, s.users, s.tls, s.ctx)
+		}
+		return prevByTag
+	}
 
 	for _, inb := range opts.Inbounds {
 		tag := inb.Tag
@@ -599,16 +740,16 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 			nlog.Core().Warn("incremental update failed, recreating inbound", "tag", tag, "error", err)
 		}
 
-		_ = im.Remove(tag)
 		logger := nopFactory.NewLogger(fmt.Sprintf("inbound/%s[%s]", inb.Type, tag))
-		if err := im.Create(s.ctx, router, logger, tag, inb.Type, inb.Options); err != nil {
+		if err := recreateInbound(s.ctx, im, router, logger, prevInbounds(), tag, inb.Type, inb.Options); err != nil {
 			return fmt.Errorf("recreate inbound %s: %w", tag, err)
 		}
 	}
 
 	if s.connTracker != nil {
-		s.connTracker.SetUserMap(buildUserMap(users))
+		s.connTracker.SetUserMap(buildUserMap(users, s.nodeConfig))
 	}
+	s.refreshUserNameAliasesLocked(s.nodeConfig, users)
 
 	nlog.Core().Debug("sing-box users hot-swapped", "users", len(users))
 	return nil
@@ -643,6 +784,60 @@ func (s *SingBox) CloseUserConnections(_ context.Context, uuid string) error {
 		return nil
 	}
 	ct.CloseByUUID(uuid)
+	// Naive connections are registered under the user's ID string, not
+	// the UUID (see buildNaive); close those registrations too.
+	if p := s.userNameAliases.Load(); p != nil {
+		for alias, userUUID := range *p {
+			if userUUID == uuid {
+				ct.CloseByUUID(alias)
+			}
+		}
+	}
+	return nil
+}
+
+// oldInboundOptions builds and parses the previous configuration and
+// returns its inbounds keyed by tag, for best-effort restoration when
+// recreating an inbound fails. Returns nil when the previous
+// configuration cannot be rebuilt.
+func oldInboundOptions(kcfg config.KernelConfig, prevConfig *model.NodeSpec, prevUsers []model.UserSpec, prevTLS kernel.TLSCert, ctx context.Context) map[string]option.Inbound {
+	if prevConfig == nil {
+		return nil
+	}
+	data, err := json.Marshal(buildConfig(kcfg, prevConfig, prevUsers, prevTLS))
+	if err != nil {
+		return nil
+	}
+	opts, err := singJSON.UnmarshalExtendedContext[option.Options](ctx, data)
+	if err != nil {
+		return nil
+	}
+	m := make(map[string]option.Inbound, len(opts.Inbounds))
+	for _, inb := range opts.Inbounds {
+		m[inb.Tag] = inb
+	}
+	return m
+}
+
+// recreateInbound replaces the inbound registered under tag with the
+// given type/options. The existing inbound is removed first so Create
+// can bind the same port. If creating the replacement fails, the
+// previous inbound (from prev, keyed by tag) is restored on a
+// best-effort basis so the node does not end up with no listener for
+// the tag; the create error is returned either way, and a restore
+// failure is only logged.
+func recreateInbound(ctx context.Context, im adapter.InboundManager, router adapter.Router, logger singLog.ContextLogger, prev map[string]option.Inbound, tag, inboundType string, options any) error {
+	_ = im.Remove(tag) // ignore error when tag doesn't exist yet
+	if err := im.Create(ctx, router, logger, tag, inboundType, options); err != nil {
+		if old, ok := prev[tag]; ok {
+			if rerr := im.Create(ctx, router, logger, tag, old.Type, old.Options); rerr != nil {
+				nlog.Core().Warn("sing-box: failed to restore previous inbound after recreate failure", "tag", tag, "error", rerr)
+			} else {
+				nlog.Core().Warn("sing-box: recreate failed, restored previous inbound", "tag", tag)
+			}
+		}
+		return err
+	}
 	return nil
 }
 
@@ -671,13 +866,24 @@ func mergeUsers(current, incoming []model.UserSpec) (merged []model.UserSpec, ch
 	return merged, changed
 }
 
-// buildUserMap creates a UUID→userID mapping used by ConnTracker to attribute
-// connections to the correct user. All sing-box protocols use the user's UUID
-// as the inbound name/username, so this covers every protocol.
-func buildUserMap(users []model.UserSpec) map[string]int {
+// buildUserMap creates an inbound-name→userID mapping used by
+// ConnTracker to attribute connections to the correct user. Almost all
+// sing-box protocols use the user's UUID as the inbound name/username.
+// The exception is naive, whose inbound username is the decimal user ID
+// (see buildNaive): for naive nodes the ID string is registered as an
+// alias for the same user, otherwise the tracker sees metadata.User =
+// "<id>", misses every lookup, and naive traffic, alive IPs and device
+// state are never attributed. (Credentials are unchanged — this is
+// purely a lookup-side alias.)
+func buildUserMap(users []model.UserSpec, nc *model.NodeSpec) map[string]int {
 	m := make(map[string]int, len(users))
 	for _, u := range users {
 		m[u.UUID] = u.ID
+	}
+	if nc != nil && nc.Protocol == "naive" {
+		for _, u := range users {
+			m[strconv.Itoa(u.ID)] = u.ID
+		}
 	}
 	return m
 }

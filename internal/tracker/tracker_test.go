@@ -280,3 +280,47 @@ func TestSpeedUsesTrackIntervalNotHardcoded10(t *testing.T) {
 		t.Errorf("InboundSpeed with interval 0 fallback = %d, want 20", got)
 	}
 }
+
+func TestPeekAliveIPsDoesNotConsume(t *testing.T) {
+	tr := New()
+	tr.Process(nil, map[int]map[string]bool{1: {"2.2.2.2": true, "1.1.1.1": true}}, 2)
+
+	first, h1 := tr.PeekAliveIPs()
+	if h1 == "" {
+		t.Fatal("expected non-empty hash for a non-empty snapshot")
+	}
+	if len(first) != 1 || len(first[1]) != 2 {
+		t.Fatalf("peek = %v, want user 1 with two IPs", first)
+	}
+
+	// A second consumer peeking the same state sees the identical
+	// snapshot and hash: peeking consumes nothing.
+	second, h2 := tr.PeekAliveIPs()
+	if h2 != h1 {
+		t.Fatalf("hash changed between peeks: %q -> %q", h1, h2)
+	}
+	if len(second) != 1 || len(second[1]) != 2 {
+		t.Fatalf("second peek = %v, want the same snapshot", second)
+	}
+
+	// The returned map is a copy: mutating it must not leak into the
+	// tracker.
+	first[1][0] = "9.9.9.9"
+	third, _ := tr.PeekAliveIPs()
+	if third[1][0] == "9.9.9.9" {
+		t.Fatal("peek returned a map aliasing tracker state")
+	}
+
+	// A changed snapshot yields a different hash; an empty snapshot
+	// yields the empty hash and an empty (non-nil) map.
+	tr.Process(nil, map[int]map[string]bool{1: {"3.3.3.3": true}}, 1)
+	_, h3 := tr.PeekAliveIPs()
+	if h3 == h1 {
+		t.Fatal("expected a different hash after the snapshot changed")
+	}
+	tr.Process(nil, nil, 0)
+	empty, h4 := tr.PeekAliveIPs()
+	if h4 != "" || empty == nil || len(empty) != 0 {
+		t.Fatalf("empty peek = (%v, %q), want empty map and empty hash", empty, h4)
+	}
+}

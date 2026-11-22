@@ -128,6 +128,12 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	if err := os.WriteFile(tmp, data, perm); err != nil {
 		return err
 	}
+	// os.WriteFile only applies perm when it creates the file; a leftover
+	// temp file from an interrupted write keeps its old permissions,
+	// which would otherwise survive the rename (e.g. key.pem at 0644).
+	if err := os.Chmod(tmp, perm); err != nil {
+		return err
+	}
 	return os.Rename(tmp, path)
 }
 
@@ -599,6 +605,25 @@ func (m *Manager) startACME(ctx context.Context, dnsSolver *certmagic.DNS01Solve
 func validateKeyPair(certPEM, keyPEM []byte) error {
 	if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
 		return err
+	}
+	return validateCertNotExpired(certPEM)
+}
+
+// validateCertNotExpired rejects certificate material whose leaf
+// certificate has already expired. Without it, file/content mode would
+// happily serve an expired certificate while the node reports healthy
+// and every TLS client rejects the handshake.
+func validateCertNotExpired(certPEM []byte) error {
+	block, _ := pem.Decode(certPEM)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return fmt.Errorf("no certificate found in PEM data")
+	}
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return fmt.Errorf("parse leaf certificate: %w", err)
+	}
+	if now := time.Now(); now.After(leaf.NotAfter) {
+		return fmt.Errorf("certificate for %q expired on %s", leaf.Subject.CommonName, leaf.NotAfter.Format(time.RFC3339))
 	}
 	return nil
 }

@@ -2,6 +2,7 @@ package xray
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"os"
@@ -229,7 +230,7 @@ func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert)
 	case "trojan":
 		return buildTrojan(base, nc, users, tc), nil
 	case "shadowsocks":
-		return buildShadowsocks(base, nc, users), nil
+		return buildShadowsocks(base, nc, users)
 	case "socks":
 		return buildSocks(base, users), nil
 	case "http":
@@ -333,23 +334,39 @@ var ss2022Methods = map[string]ss2022Config{
 	"2022-blake3-chacha20-poly1305": {"2022-blake3-chacha20-poly1305", 32},
 }
 
-func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
+// ss2022UserKey derives the per-user key for SS2022 multi-user mode from
+// a user's UUID: the UUID bytes zero-padded (or truncated) to the method's
+// key size, base64-encoded. xray-core feeds this string verbatim into its
+// password table both for config-built clients ("password") and for
+// hot-added users (ss2022.MemoryAccount.Key via toMemoryUser), so the two
+// paths MUST use this one derivation — a hot-added user whose key differs
+// from the config-derived one can never authenticate.
+func ss2022UserKey(uuid string, size int) string {
+	raw := make([]byte, size)
+	copy(raw, uuid)
+	return base64.StdEncoding.EncodeToString(raw)
+}
+
+func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) (M, error) {
 	ss2022, isSS2022 := ss2022Methods[nc.Cipher]
+
+	if isSS2022 && nc.Cipher == "2022-blake3-chacha20-poly1305" && len(users) > 0 {
+		// xray-core rejects this combination at config load with an
+		// opaque error; fail here instead with the actual reason.
+		// With zero users the node runs in single-user (server-key-only)
+		// mode, which xray does support for this method.
+		return nil, fmt.Errorf("xray: shadowsocks method %q cannot serve per-user clients: xray-core only supports 2022-blake3-aes-*-gcm methods for multi-user mode; use a blake3-aes method or remove all users", nc.Cipher)
+	}
 
 	clients := make([]M, 0, len(users))
 
 	if isSS2022 {
 		// SS2022: server key at top level, per-user key must be Base64 of fixed-length raw bytes.
 		// Only blake3-aes-* supports multi-user in Xray; chacha20 variant is single-user only.
-		rawBuf := make([]byte, ss2022.size)
 		for i := range users {
 			u := &users[i]
-			for j := range rawBuf {
-				rawBuf[j] = 0
-			}
-			copy(rawBuf, u.UUID)
 			clients = append(clients, M{
-				"password": base64.StdEncoding.EncodeToString(rawBuf),
+				"password": ss2022UserKey(u.UUID, ss2022.size),
 				"email":    userEmail(u.ID),
 			})
 		}
@@ -376,7 +393,7 @@ func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
 			"network": "tcp,udp",
 		}
 	}
-	return base
+	return base, nil
 }
 
 func buildSocks(base M, users []model.UserSpec) M {
@@ -578,9 +595,21 @@ func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert) {
 				// PHP sends empty arrays [] instead of {} for empty objects;
 				// xray rejects [] for fields that expect objects (e.g. sockopt, tlsSettings).
 				// Recursively strip empty arrays from the extra map before passing to xray.
-				if m, ok := v.(map[string]interface{}); ok && len(m) > 0 {
-					sanitizeEmptyArrays(m)
-					xhttpSettings["extra"] = m
+				// Some panels deliver extra as a JSON-encoded string rather
+				// than an object; parse it instead of silently dropping it.
+				var extraMap map[string]interface{}
+				switch val := v.(type) {
+				case map[string]interface{}:
+					extraMap = val
+				case string:
+					var parsed map[string]interface{}
+					if err := json.Unmarshal([]byte(val), &parsed); err == nil {
+						extraMap = parsed
+					}
+				}
+				if len(extraMap) > 0 {
+					sanitizeEmptyArrays(extraMap)
+					xhttpSettings["extra"] = extraMap
 				}
 			}
 		}

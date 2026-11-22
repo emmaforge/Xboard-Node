@@ -18,6 +18,31 @@ import (
 	"github.com/cedar2025/xboard-node/internal/model"
 )
 
+func TestBuildUserMapNaiveAlias(t *testing.T) {
+	// Naive inbound usernames are the decimal user IDs, not UUIDs (see
+	// buildNaive). The tracker resolves metadata.User through this map,
+	// so on naive nodes the ID string must alias the same user or naive
+	// traffic/limits/device state never resolve. Other protocols must
+	// NOT gain the alias (their names already are UUIDs).
+	users := []model.UserSpec{{ID: 42, UUID: "uuid-42"}, {ID: 7, UUID: "uuid-7"}}
+
+	m := buildUserMap(users, &model.NodeSpec{Protocol: "naive"})
+	if m["uuid-42"] != 42 || m["uuid-7"] != 7 {
+		t.Fatalf("naive map missing UUID keys: %v", m)
+	}
+	if m["42"] != 42 || m["7"] != 7 {
+		t.Fatalf("naive map missing ID-string aliases: %v", m)
+	}
+
+	m = buildUserMap(users, &model.NodeSpec{Protocol: "vmess"})
+	if _, ok := m["42"]; ok {
+		t.Fatalf("non-naive map must not contain ID-string aliases: %v", m)
+	}
+	if m["uuid-42"] != 42 {
+		t.Fatalf("non-naive map missing UUID keys: %v", m)
+	}
+}
+
 // fakePacketConn is a minimal N.PacketConn with scripted reads, used to
 // drive trackedPacketConn through both its direct and CopyPacket paths.
 type fakePacketConn struct {

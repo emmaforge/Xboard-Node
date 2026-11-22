@@ -101,3 +101,70 @@ func TestApplyTransport_WS_HostPriority(t *testing.T) {
 		}
 	})
 }
+
+func TestOutboundConfigToSingboxDetour(t *testing.T) {
+	// sing-box chains outbounds via "detour"; the panel field is
+	// ProxyTag. The converter used to emit "proxy_tag", which sing-box
+	// does not define, so chained outbounds silently went direct.
+	out := outboundConfigToSingbox(model.OutboundConfig{
+		Tag:      "chain",
+		Protocol: "socks",
+		Settings: map[string]any{"server": "127.0.0.1", "server_port": 1080},
+		ProxyTag: "upstream",
+	})
+	if out["detour"] != "upstream" {
+		t.Fatalf("detour = %v, want upstream", out["detour"])
+	}
+	if _, ok := out["proxy_tag"]; ok {
+		t.Fatalf("outbound must not contain proxy_tag: %v", out)
+	}
+}
+
+func TestBuildInboundProxyProtocolAndListenIP(t *testing.T) {
+	// The panel proxy-protocol setting must reach the inbound as
+	// ListenOptions.proxy_protocol (it used to be commented out), and
+	// a configured listen IP must replace the "::" default (mirroring
+	// the xray kernel).
+	nc := &panel.NodeConfig{
+		Protocol:            "vmess",
+		ServerPort:          443,
+		ListenIP:            "192.0.2.1",
+		AcceptProxyProtocol: true,
+	}
+	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	if inbound == nil {
+		t.Fatal("buildInbound(vmess) = nil")
+	}
+	if inbound["proxy_protocol"] != true {
+		t.Fatalf("proxy_protocol = %v, want true", inbound["proxy_protocol"])
+	}
+	if inbound["listen"] != "192.0.2.1" {
+		t.Fatalf("listen = %v, want 192.0.2.1", inbound["listen"])
+	}
+
+	// Defaults: no proxy protocol key, listen "::".
+	nc2 := &panel.NodeConfig{Protocol: "vmess", ServerPort: 443}
+	inbound = buildInbound(testNodeSpec(nc2), testUsers, kernel.TLSCert{})
+	if _, ok := inbound["proxy_protocol"]; ok {
+		t.Fatalf("proxy_protocol must be omitted when disabled: %v", inbound)
+	}
+	if inbound["listen"] != "::" {
+		t.Fatalf("listen = %v, want ::", inbound["listen"])
+	}
+}
+
+func TestValidateSingboxTransport(t *testing.T) {
+	// Transports with no implementation in the pinned sing-box fork
+	// (kcp is the known gap; xhttp/splithttp likewise) must be rejected
+	// with a clear error instead of an unloadable config.
+	for _, net := range []string{"kcp", "xhttp", "splithttp", "mkcp"} {
+		if err := validateSingboxTransport(&model.NodeSpec{Network: net}); err == nil {
+			t.Fatalf("network %q: expected error, got nil", net)
+		}
+	}
+	for _, net := range []string{"", "tcp", "ws", "http", "h2", "httpupgrade", "grpc", "quic"} {
+		if err := validateSingboxTransport(&model.NodeSpec{Network: net}); err != nil {
+			t.Fatalf("network %q: unexpected error %v", net, err)
+		}
+	}
+}

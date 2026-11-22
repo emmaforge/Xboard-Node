@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -76,7 +75,14 @@ type Xray struct {
 	inboundTag     string
 	lastKernelHash string
 	cumTraffic     map[int][2]int64
-	speedLimitFunc func(string) *rate.Limiter
+	// departedTraffic holds the IDs of users removed since the last
+	// GetUserTraffic poll. Their final counter deltas are folded into
+	// cumTraffic at removal time (the counters are unreachable once the
+	// ledger drops them); aggregateStats reports their totals exactly
+	// once and clears the mark, so a removed user's last slice of
+	// traffic is billed instead of stranded in cumTraffic forever.
+	departedTraffic map[int]bool
+	speedLimitFunc  func(string) *rate.Limiter
 	// deviceLimitRejectedFunc is called once per device-limit rejection.
 	// Stored so it survives instance restarts (which create a fresh
 	// LimitDispatcher) and applied in updateDispatcherLimits.
@@ -114,7 +120,7 @@ func (x *Xray) Capabilities() kernel.Capabilities {
 func (x *Xray) Protocols() []string {
 	return []string{
 		"vmess", "vless", "trojan", "shadowsocks",
-		"hysteria",
+		"hysteria", "socks", "http",
 	}
 }
 
@@ -165,15 +171,18 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	old := x.instance
 	oldLD := x.limitDispatcher
 	oldTag := x.inboundTag
+	oldUsers := x.users
 	// Harvest the old instance's unreported stats deltas into cumTraffic
 	// BEFORE swapping: the old instance's counters are per-instance, so
 	// resetting cumTraffic here (the old behaviour) silently dropped all
-	// traffic accumulated since the last poll. aggregateStats reads the
+	// traffic accumulated since the last poll. The fold reads the
 	// still-current (old) instance and users, so it must run before the
-	// swap below; deltas arriving between this harvest and the old
-	// instance's close are the only remaining (sub-second) loss window.
+	// swap below. Deltas the old instance accumulates while it drains
+	// in Phase 5 are folded by a second harvest just before it is
+	// closed (see closeOld); the two folds partition the counters via
+	// Set(0), so nothing is counted twice.
 	if old != nil {
-		_, _ = x.aggregateStats()
+		x.foldUserStats(statsManagerOf(old), oldUsers)
 	}
 	x.instance = inst
 	x.limitDispatcher = ld
@@ -189,7 +198,14 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	x.mu.Unlock()
 
 	// ── Phase 5: Recycle old (background, non-blocking) ─────────────────
-	closeOld(old, oldLD, oldTag)
+	closeOld(old, oldLD, oldTag, func() {
+		// Final harvest of the old instance, after its drain: traffic
+		// its surviving connections generated since the Phase-4 fold
+		// would otherwise die with the instance.
+		x.mu.Lock()
+		x.foldUserStats(statsManagerOf(old), oldUsers)
+		x.mu.Unlock()
+	})
 
 	x.rememberUserEmails(users)
 	x.updateDispatcherLimits(users)
@@ -207,10 +223,6 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 // instance restart for most transport/TLS settings, it triggers a full restart
 // if any kernel-affecting fields (hash mismatch) have changed.
 func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
-	x.rememberUserEmails(users)
-	x.updateDispatcherLimits(users)
-	x.updateBandwidthLimits(users)
-
 	newHash := kernel.ComputeHash(nodeConfig, users)
 
 	x.mu.Lock()
@@ -218,11 +230,20 @@ func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ke
 	if same {
 		x.users = users
 		x.mu.Unlock()
+		// Config unchanged: refreshing limits on the live instance is
+		// the whole update, so it is safe to apply them here.
+		x.rememberUserEmails(users)
+		x.updateDispatcherLimits(users)
+		x.updateBandwidthLimits(users)
 		nlog.Core().Debug("xray: limits updated, kernel configuration unchanged")
 		return nil
 	}
 	x.mu.Unlock()
 
+	// Config changed: do NOT touch the live instance's limits yet.
+	// Start applies the new limits only after the new instance is
+	// running; if Start fails, the old instance keeps serving with
+	// its own (matching) limits instead of the new list's.
 	nlog.Core().Info("xray: configuration changed, performing full restart")
 	return x.Start(nodeConfig, users, tls)
 }
@@ -505,21 +526,29 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 	for _, u := range users {
 		removeSet[u.ID] = struct{}{}
 	}
-	var kept []model.UserSpec
-	removed := 0
-	for _, u := range x.users {
+	prevUsers := x.users
+	var kept, toRemove []model.UserSpec
+	for _, u := range prevUsers {
 		if _, rm := removeSet[u.ID]; rm {
-			removed++
+			toRemove = append(toRemove, u)
 		} else {
 			kept = append(kept, u)
 		}
 	}
+	removed := len(toRemove)
 	if removed == 0 {
 		x.mu.Unlock()
 		return 0, nil
 	}
 
 	if len(kept) == 0 {
+		// Last users going away: fold their final stats and mark them
+		// departed BEFORE Stop discards the instance, or their traffic
+		// since the last poll is lost with it.
+		x.foldUserStats(statsManagerOf(x.instance), prevUsers)
+		for _, u := range toRemove {
+			x.markDepartedLocked(u.ID)
+		}
 		x.mu.Unlock()
 		x.Stop()
 		return removed, nil
@@ -533,28 +562,61 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 		if err := x.Start(nc, kept, t); err != nil {
 			return 0, err
 		}
+		// Start's swap harvest folded the old instance's counters for
+		// the old ledger (which included the removed users); mark them
+		// so their final totals are reported once.
+		x.mu.Lock()
+		for _, u := range toRemove {
+			x.markDepartedLocked(u.ID)
+		}
+		x.mu.Unlock()
 		return removed, nil
 	}
+
+	// Harvest the removed users' stats BEFORE the removals land: once
+	// they leave the ledger, aggregateStats no longer reads their
+	// counters and whatever they accumulated since the last poll would
+	// be stranded in the instance.
+	x.foldUserStats(statsManagerOf(x.instance), prevUsers)
 	x.mu.Unlock()
 
 	ctx := context.Background()
 	actualRemoved := 0
+	failedRemove := make(map[int]bool)
 	for _, u := range users {
 		email := userEmail(u.ID)
 		if err := um.RemoveUser(ctx, email); err != nil {
 			nlog.Core().Debug("xray: RemoveUser skipped", "user", u.ID, "error", err)
+			failedRemove[u.ID] = true
 			continue
 		}
 		actualRemoved++
 	}
 
-	x.mu.Lock()
-	x.users = kept
-	x.mu.Unlock()
-	x.updateDispatcherLimits(kept)
-	x.updateBandwidthLimits(kept)
+	// The ledger must reflect the kernel, not the intent (same rule as
+	// UpdateUsers): a user whose RemoveUser failed is still in the
+	// validator, so they stay in the ledger — otherwise every later
+	// sync diffs ledger-vs-target, sees nothing to do, and the stale
+	// validator entry becomes permanent while the user also drops out
+	// of traffic stats and limit enforcement.
+	ledger := ledgerAfterUserOps(kept, toRemove, nil, failedRemove)
+	ledgerIDs := make(map[int]bool, len(ledger))
+	for _, u := range ledger {
+		ledgerIDs[u.ID] = true
+	}
 
-	nlog.Core().Info("xray: users removed via UserManager", "removed", actualRemoved, "total", len(kept))
+	x.mu.Lock()
+	x.users = ledger
+	for _, u := range toRemove {
+		if !failedRemove[u.ID] && !ledgerIDs[u.ID] {
+			x.markDepartedLocked(u.ID)
+		}
+	}
+	x.mu.Unlock()
+	x.updateDispatcherLimits(ledger)
+	x.updateBandwidthLimits(ledger)
+
+	nlog.Core().Info("xray: users removed via UserManager", "removed", actualRemoved, "total", len(ledger))
 	return actualRemoved, nil
 }
 
@@ -590,8 +652,29 @@ func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err erro
 		if err = x.Start(nc, users, t); err != nil {
 			return 0, 0, err
 		}
+		// Start's swap harvest folded the old instance's counters for
+		// the old ledger; mark users who left the set entirely (not
+		// UUID rotations, whose ID stays) so their final totals are
+		// reported once.
+		newIDs := make(map[int]bool, len(users))
+		for _, u := range users {
+			newIDs[u.ID] = true
+		}
+		x.mu.Lock()
+		for _, u := range toRemove {
+			if !newIDs[u.ID] {
+				x.markDepartedLocked(u.ID)
+			}
+		}
+		x.mu.Unlock()
 		return
 	}
+
+	// Harvest stats BEFORE the removals below land: once a user leaves
+	// the ledger, aggregateStats no longer reads their counters and
+	// whatever they accumulated since the last poll would be stranded
+	// in the instance.
+	x.foldUserStats(statsManagerOf(x.instance), x.users)
 
 	proto := x.protocol
 	nc := x.nodeConfig
@@ -631,9 +714,20 @@ func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err erro
 		actualAdded++
 	}
 	ledger := ledgerAfterUserOps(users, toRemove, failedAdd, failedRemove)
+	ledgerIDs := make(map[int]bool, len(ledger))
+	for _, u := range ledger {
+		ledgerIDs[u.ID] = true
+	}
 
 	x.mu.Lock()
 	x.users = ledger
+	// Users who actually left (successful remove, ID not carried over
+	// by a UUID rotation) get one final traffic report.
+	for _, u := range toRemove {
+		if !failedRemove[u.ID] && !ledgerIDs[u.ID] {
+			x.markDepartedLocked(u.ID)
+		}
+	}
 	x.mu.Unlock()
 	x.rememberUserEmails(ledger)
 	x.updateDispatcherLimits(ledger)
@@ -740,9 +834,13 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 		}
 
 	case "shadowsocks":
-		if strings.HasPrefix(nc.Cipher, "2022-blake3-") {
-			// 2022-blake3 multi-user mode
-			mu.Account = &ss2022.MemoryAccount{Key: u.UUID}
+		if ss2022Cfg, isSS2022 := ss2022Methods[nc.Cipher]; isSS2022 {
+			// 2022 multi-user mode: the key must be the exact string
+			// the config path derives (see ss2022UserKey) — xray-core
+			// feeds MemoryAccount.Key verbatim into its password
+			// table, so the raw UUID here would register a different
+			// PSK than the config-built client and never authenticate.
+			mu.Account = &ss2022.MemoryAccount{Key: ss2022UserKey(u.UUID, ss2022Cfg.size)}
 		} else {
 			// Traditional SS — build via getCipher path. An unknown
 			// cipher is an error, not a silent AES-256-GCM default:
@@ -816,7 +914,11 @@ func (x *Xray) ensureGeoData(nc *model.NodeSpec) {
 	if err := geodata.Ensure(dir, needIP, needSite, "xray"); err != nil {
 		nlog.Core().Warn("geo database unavailable", "error", err)
 	}
-	os.Setenv("XRAY_LOCATION_ASSET", dir)
+	// Process-global state: only write it when it actually changes,
+	// not on every Start.
+	if os.Getenv("XRAY_LOCATION_ASSET") != dir {
+		os.Setenv("XRAY_LOCATION_ASSET", dir)
+	}
 }
 
 // marshalConfig builds the xray JSON config and returns the raw bytes.
@@ -845,7 +947,16 @@ func startWithTimeout(inst *xrayCore.Instance, timeout time.Duration) error {
 		}
 		return nil
 	case <-time.After(timeout):
-		go inst.Close()
+		// Start may still succeed after the deadline. Closing the
+		// instance concurrently with its own Start is racy, and
+		// dropping the reference would leak a listening instance
+		// nobody owns. Keep the handle: once the Start goroutine
+		// returns, close the instance if it did come up.
+		go func() {
+			if err := <-done; err == nil {
+				inst.Close()
+			}
+		}()
 		return fmt.Errorf("start xray: timeout after %v", timeout)
 	}
 }
@@ -877,8 +988,10 @@ func removeInboundListener(inst *xrayCore.Instance, tag string) {
 // (with SO_REUSEPORT a still-listening old instance would split new
 // connections with the new one). Only the drain + hard close run in the
 // background, bounded by recycleDrainTimeout; a drain timeout still ends
-// in a hard close via inst.Close().
-func closeOld(inst *xrayCore.Instance, ld *LimitDispatcher, tag string) {
+// in a hard close via inst.Close(). harvest, when non-nil, runs after
+// the drain and immediately before the hard close (Start uses it for a
+// final stats fold of the old instance).
+func closeOld(inst *xrayCore.Instance, ld *LimitDispatcher, tag string, harvest func()) {
 	if inst == nil {
 		return
 	}
@@ -889,7 +1002,11 @@ func closeOld(inst *xrayCore.Instance, ld *LimitDispatcher, tag string) {
 		if ld != nil {
 			drainConns(ld, recycleDrainTimeout)
 		}
-		// 3. Hard close, even if the drain timed out.
+		// 3. Final harvest (e.g. stats) while the instance is still open.
+		if harvest != nil {
+			harvest()
+		}
+		// 4. Hard close, even if the drain timed out.
 		inst.Close()
 		if ld != nil {
 			ld.ResetConns()
@@ -910,21 +1027,35 @@ func drainConns(ld *LimitDispatcher, timeout time.Duration) {
 	}
 }
 
-// aggregateStats is a fallback path that reads xray's built-in stats counters
-// when LimitDispatcher is not available. Returns per-user cumulative traffic.
-// Must be called with x.mu held.
-func (x *Xray) aggregateStats() (map[int][2]int64, error) {
-	sm := x.instance.GetFeature(stats.ManagerType())
+// statsManagerOf returns the stats.Manager of an xray instance, or nil
+// when the instance or the feature is unavailable.
+func statsManagerOf(inst *xrayCore.Instance) stats.Manager {
+	if inst == nil {
+		return nil
+	}
+	sm := inst.GetFeature(stats.ManagerType())
 	if sm == nil {
-		return nil, nil
+		return nil
 	}
 	mgr, ok := sm.(stats.Manager)
 	if !ok {
-		return nil, nil
+		return nil
 	}
+	return mgr
+}
 
-	traffic := make(map[int][2]int64)
-	for _, u := range x.users {
+// foldUserStats reads (and resets) the per-user traffic counters of mgr
+// for the given users and folds the deltas into x.cumTraffic. Must be
+// called with x.mu held. Counter reads use Set(0), which atomically
+// takes the current value, so each delta is folded exactly once even
+// when several folds touch the same counter over an instance's life
+// (poll harvest, removal harvest, pre-swap and post-drain recycle
+// harvests partition the deltas between them — they never overlap).
+func (x *Xray) foldUserStats(mgr stats.Manager, users []model.UserSpec) {
+	if mgr == nil {
+		return
+	}
+	for _, u := range users {
 		email := userEmail(u.ID)
 
 		var dUp, dDown int64
@@ -941,10 +1072,44 @@ func (x *Xray) aggregateStats() (map[int][2]int64, error) {
 			cum[1] += dDown
 			x.cumTraffic[u.ID] = cum
 		}
+	}
+}
 
+// markDepartedLocked records a user ID whose final traffic totals must
+// be reported once by the next aggregateStats even though the user is
+// leaving the ledger. Must be called with x.mu held.
+func (x *Xray) markDepartedLocked(userID int) {
+	if x.departedTraffic == nil {
+		x.departedTraffic = make(map[int]bool)
+	}
+	x.departedTraffic[userID] = true
+}
+
+// aggregateStats reads xray's built-in stats counters and returns
+// per-user cumulative traffic. Must be called with x.mu held.
+func (x *Xray) aggregateStats() (map[int][2]int64, error) {
+	mgr := statsManagerOf(x.instance)
+	if mgr == nil {
+		return nil, nil
+	}
+	x.foldUserStats(mgr, x.users)
+
+	traffic := make(map[int][2]int64)
+	for _, u := range x.users {
 		if cum := x.cumTraffic[u.ID]; cum[0] > 0 || cum[1] > 0 {
 			traffic[u.ID] = cum
 		}
+	}
+	// Users removed since the last poll: their final deltas were folded
+	// into cumTraffic at removal time. Report their totals exactly once
+	// so the tail of their traffic is billed, then clear the mark (the
+	// cumTraffic entry itself stays, so a later re-add of the same ID
+	// continues from the correct cumulative base).
+	for id := range x.departedTraffic {
+		if cum := x.cumTraffic[id]; cum[0] > 0 || cum[1] > 0 {
+			traffic[id] = cum
+		}
+		delete(x.departedTraffic, id)
 	}
 	return traffic, nil
 }

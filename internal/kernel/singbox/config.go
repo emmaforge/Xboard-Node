@@ -132,7 +132,11 @@ func outboundConfigToSingbox(oc model.OutboundConfig) M {
 	}
 
 	if oc.ProxyTag != "" {
-		m["proxy_tag"] = oc.ProxyTag
+		// sing-box chains outbounds through "detour"; it has no
+		// "proxy_tag" field (that is the panel/xray spelling). Emitting
+		// proxy_tag was silently ignored, sending the outbound direct
+		// instead of through the intended chain proxy.
+		m["detour"] = oc.ProxyTag
 	}
 	return m
 }
@@ -528,9 +532,15 @@ func mergeCustomSingboxRoute(cfg M, customRoute map[string]any) {
 }
 
 func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	// Honor the panel-configured listen address like the xray kernel
+	// does; "::" (all interfaces) is only the fallback.
+	listen := "::"
+	if nc.ListenIP != "" {
+		listen = nc.ListenIP
+	}
 	base := M{
 		"tag":         nc.Protocol + "-in",
-		"listen":      "::",
+		"listen":      listen,
 		"listen_port": nc.ServerPort,
 	}
 
@@ -663,6 +673,8 @@ func buildVMess(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TL
 	if nc.TLS == 1 {
 		if tls := buildTLSConfig(nc, tc); tls != nil {
 			base["tls"] = tls
+		} else {
+			nlog.Core().Warn("vmess TLS is enabled but no certificate is available; the inbound will run without TLS until cert_mode provides cert/key")
 		}
 	}
 
@@ -696,6 +708,8 @@ func buildVLESS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TL
 	if nc.TLS == 1 {
 		if tls := buildTLSConfig(nc, tc); tls != nil {
 			base["tls"] = tls
+		} else {
+			nlog.Core().Warn("vless TLS is enabled but no certificate is available; the inbound will run without TLS until cert_mode provides cert/key")
 		}
 	} else if nc.TLS == 2 {
 		base["tls"] = buildRealityConfig(nc)
@@ -901,6 +915,40 @@ func buildHTTP(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLS
 		}
 	}
 	return base
+}
+
+// singboxSupportedTransports lists the panel network values this kernel
+// can actually build: the V2Ray transport types registered in the pinned
+// sing-box fork (constant/v2ray.go: http, ws, quic, grpc, httpupgrade),
+// plus "h2" (the panel spelling applyTransport maps to http) and the
+// no-transport values "" / "tcp". Anything else (e.g. "kcp", which the
+// panel offers for xray nodes) has no sing-box implementation and would
+// otherwise be copied verbatim into transport.type, failing config load
+// with an opaque error. The model layer's singboxUnsupportedTransports
+// only lists xhttp/splithttp and only gates panel conversion, so this
+// allowlist is the kernel-side backstop; Start/Reload enforce it.
+var singboxSupportedTransports = map[string]bool{
+	"":            true,
+	"tcp":         true,
+	"ws":          true,
+	"http":        true,
+	"h2":          true,
+	"httpupgrade": true,
+	"grpc":        true,
+	"quic":        true,
+}
+
+// validateSingboxTransport rejects node configs whose transport the
+// pinned sing-box fork cannot build, with an error that names the
+// transport instead of a downstream config-load failure.
+func validateSingboxTransport(nc *model.NodeSpec) error {
+	if nc == nil {
+		return nil
+	}
+	if !singboxSupportedTransports[nc.Network] {
+		return fmt.Errorf("transport %q is not supported by the sing-box kernel; use the xray kernel for this node", nc.Network)
+	}
+	return nil
 }
 
 // wsHeadersWithHost merges a WS host field into a headers value under the
@@ -1109,6 +1157,13 @@ func applyMultiplex(base M, nc *model.NodeSpec) {
 		return
 	}
 
+	// The pinned sing-box fork's InboundMultiplexOptions defines only
+	// enabled/padding/brutal: the tuning fields the panel model carries
+	// (Protocol, MaxConnections, MinStreams, MaxStreams) exist solely on
+	// OutboundMultiplexOptions (client side) — the server auto-negotiates
+	// the mux protocol and has no connection/stream caps. Emitting them
+	// here would also fail config parsing ("unknown field"), so they are
+	// deliberately not forwarded.
 	mux := M{
 		"enabled": true,
 	}
@@ -1133,10 +1188,13 @@ func applyMultiplex(base M, nc *model.NodeSpec) {
 }
 
 func applyProxyProtocol(base M, nc *model.NodeSpec) {
-	// if !nc.GetProxyProtocol() {
-	// 	return
-	// }
-	// base["proxy_protocol"] = true
+	if !nc.GetProxyProtocol() {
+		return
+	}
+	// ListenOptions.proxy_protocol in the pinned sing-box fork; mirrors
+	// the xray kernel honoring the same panel setting via
+	// sockopt.acceptProxyProtocol.
+	base["proxy_protocol"] = true
 }
 
 // extractECHInbound extracts ECH config for sing-box server (inbound).

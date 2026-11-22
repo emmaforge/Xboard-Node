@@ -4,9 +4,9 @@ package machine
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
@@ -23,6 +23,21 @@ type nodeHandle struct {
 	cancel  context.CancelFunc
 	done    chan struct{}
 	mailbox *controlplane.NodeMailbox
+
+	// spec is the panel node description the service was started
+	// from, kept so the orchestrator can restart the service with
+	// the same identity (WS adoption, kernel re-evaluation).
+	spec panel.MachineNode
+	// pushClient is the shared WS client this node's push adapter
+	// was bound to at start (nil if WS was unavailable). A running
+	// service cannot be rebound, so a mismatch with the current
+	// shared client marks the node for a restart.
+	pushClient *panel.WSClient
+	// kernelType is the kernel the service was started with (after
+	// auto-switch resolution), and lastKernelCheck is when the
+	// orchestrator last re-checked it against the panel config.
+	kernelType      string
+	lastKernelCheck time.Time
 }
 
 // Orchestrator manages all nodes bound to a panel machine. It:
@@ -52,6 +67,22 @@ type Orchestrator struct {
 	ws         *panel.WSClient
 	wsCancel   context.CancelFunc
 	wsDisabled bool
+	// wsDisconnectedAt (guarded by wsMu) is when the shared WS last
+	// transitioned to disconnected; zero while connected or when no
+	// client exists. The WS-retry ticker uses it to re-handshake a
+	// client that has been down for a long time, mirroring the
+	// standalone service's discovery rule.
+	wsDisconnectedAt time.Time
+
+	// discoverMu serializes the apply phase of rediscover (stops and
+	// starts), and discoverGen is a monotonically increasing
+	// generation claimed by each rediscover run at its start. A run
+	// whose generation is no longer current when it reaches the
+	// apply phase holds a snapshot that a newer run has superseded
+	// and must not act on it — previously two interleaved runs could
+	// stop a node the fresher run had just confirmed.
+	discoverMu  sync.Mutex
+	discoverGen atomic.Uint64
 
 	// runCtx is stored from Run() so that onWSEvent can trigger rediscover
 	// for sync.nodes events without blocking the main loop.
@@ -80,7 +111,46 @@ func (o *Orchestrator) setWSClient(ws *panel.WSClient, cancel context.CancelFunc
 	o.wsMu.Lock()
 	o.ws = ws
 	o.wsCancel = cancel
+	// A (re)assigned client starts a fresh disconnect window: the
+	// re-handshake watchdog measures the new client's own outage,
+	// not its predecessor's.
+	o.wsDisconnectedAt = time.Time{}
 	o.wsMu.Unlock()
+}
+
+// wsDisconnectedFor reports how long the shared WS has been
+// continuously disconnected (0 while connected or when the clock
+// has not started).
+func (o *Orchestrator) wsDisconnectedFor() time.Duration {
+	o.wsMu.RLock()
+	defer o.wsMu.RUnlock()
+	if o.wsDisconnectedAt.IsZero() {
+		return 0
+	}
+	return time.Since(o.wsDisconnectedAt)
+}
+
+// noteWSStatus maintains the disconnect clock from status
+// notifications: the first disconnect starts it, reconnect clears it.
+func (o *Orchestrator) noteWSStatus(connected bool) {
+	o.wsMu.Lock()
+	defer o.wsMu.Unlock()
+	if connected {
+		o.wsDisconnectedAt = time.Time{}
+	} else if o.wsDisconnectedAt.IsZero() {
+		o.wsDisconnectedAt = time.Now()
+	}
+}
+
+// beginDiscover claims the next rediscovery generation.
+func (o *Orchestrator) beginDiscover() uint64 {
+	return o.discoverGen.Add(1)
+}
+
+// discoverStale reports whether a newer rediscovery run has begun
+// since gen was claimed, making gen's snapshot unsafe to act on.
+func (o *Orchestrator) discoverStale(gen uint64) bool {
+	return o.discoverGen.Load() != gen
 }
 
 // setWSDisabled marks WS as panel-disabled under wsMu.
@@ -146,8 +216,13 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	defer statusTicker.Stop()
 
 	// B12: if the initial WS handshake failed, retry it on this ticker
-	// instead of staying REST-only forever. WSClient.Run reconnects on
-	// its own once started, so this only covers the never-started case.
+	// instead of staying REST-only forever. The ticker now stays alive
+	// for the whole run: it is also the re-handshake watchdog. A
+	// WSClient reconnects on its own once started, but it reconnects
+	// to the URL from its original handshake forever — if the panel
+	// moves or replaces the WS endpoint, a client that has been
+	// disconnected for a long time is re-handshaken and replaced,
+	// mirroring the standalone service's discovery rule.
 	wsRetryTicker := time.NewTicker(wsRetryInterval)
 	defer wsRetryTicker.Stop()
 
@@ -164,12 +239,42 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 			o.reportMachineStatus()
 
 		case <-wsRetryTicker.C:
-			if o.wsClient() == nil && !o.wsDisabledFlag() {
-				o.tryStartWS(ctx)
-				if o.wsClient() != nil || o.wsDisabledFlag() {
-					wsRetryTicker.Stop()
-				}
-			}
+			o.wsWatchdog(ctx)
+		}
+	}
+}
+
+// wsRehandshakeAfter is how long the shared WS may stay disconnected
+// before the orchestrator re-handshakes and replaces the client
+// (same threshold as the standalone service's WS discovery).
+const wsRehandshakeAfter = 10 * time.Minute
+
+// wsWatchdog runs on the WS-retry ticker: it starts the shared WS
+// when there is none, and re-handshakes a client that has been
+// disconnected for longer than wsRehandshakeAfter. Whenever a client
+// is (re)created, running nodes whose push adapter is bound to a
+// previous (or no) client are restarted onto it (see
+// adoptWSForRunningNodes).
+func (o *Orchestrator) wsWatchdog(ctx context.Context) {
+	if o.wsDisabledFlag() {
+		return
+	}
+	if o.wsClient() == nil {
+		o.tryStartWS(ctx)
+		if o.wsClient() != nil {
+			o.adoptWSForRunningNodes(ctx)
+		}
+		return
+	}
+	if o.wsDisconnectedFor() > wsRehandshakeAfter {
+		nlog.Core().Info("machine: ws disconnected for over 10m, re-handshaking")
+		if cancel := o.wsCancelFunc(); cancel != nil {
+			cancel()
+		}
+		o.setWSClient(nil, nil)
+		o.tryStartWS(ctx)
+		if o.wsClient() != nil {
+			o.adoptWSForRunningNodes(ctx)
 		}
 	}
 }
@@ -186,7 +291,7 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	nodeCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	mb := controlplane.NewNodeMailbox()
-	handle := &nodeHandle{cancel: cancel, done: done, mailbox: mb}
+	handle := &nodeHandle{cancel: cancel, done: done, mailbox: mb, spec: mn}
 	o.nodes[mn.ID] = handle
 	o.mu.Unlock()
 
@@ -221,13 +326,26 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	// Reset cached ETag so the subsequent GetConfig in Initial() gets a full response.
 	perNodeClient.ResetConfigETag()
 
+	ws := o.wsClient()
 	var push controlplane.PushClient
-	if ws := o.wsClient(); ws != nil {
+	if ws != nil {
 		push = &machineNodePush{
 			nodeID: mn.ID,
 			ws:     ws,
 		}
 	}
+
+	// Record what the service is being started with: the resolved
+	// kernel (freshly checked just now, so the re-evaluation clock
+	// starts here) and the WS client its push adapter is bound to.
+	// Later orchestrator passes compare against these to detect a
+	// node that needs a restart (see adoptWSForRunningNodes and
+	// reevaluateNodeKernel).
+	o.mu.Lock()
+	handle.kernelType = nodeCfg.Kernel.Type
+	handle.lastKernelCheck = time.Now()
+	handle.pushClient = ws
+	o.mu.Unlock()
 
 	// The registerFn is called by MachinePanelControlPlane.Initial() to expose
 	// the node mailbox + status channel to the Service.
@@ -342,15 +460,33 @@ func (o *Orchestrator) stopAll() {
 // ─── Node discovery ──────────────────────────────────────────────────────
 
 func (o *Orchestrator) rediscover(ctx context.Context) {
+	// Claim a generation before fetching: if a newer run begins
+	// while this one is still fetching or applying, this run's
+	// snapshot has been superseded and it must not act on it. The
+	// apply phase is additionally serialized on discoverMu, so two
+	// runs' stop/start sequences can never interleave.
+	gen := o.beginDiscover()
+
 	nodesResp, err := o.client.GetMachineNodes()
 	if err != nil {
 		nlog.Core().Warn("machine node discovery failed", "error", err)
+		return
+	}
+	if o.discoverStale(gen) {
+		nlog.Core().Debug("machine: skipping superseded rediscovery run")
 		return
 	}
 
 	wanted := make(map[int]panel.MachineNode, len(nodesResp.Nodes))
 	for _, n := range nodesResp.Nodes {
 		wanted[n.ID] = n
+	}
+
+	o.discoverMu.Lock()
+	defer o.discoverMu.Unlock()
+	if o.discoverStale(gen) {
+		nlog.Core().Debug("machine: skipping superseded rediscovery run")
+		return
 	}
 
 	o.mu.Lock()
@@ -369,6 +505,104 @@ func (o *Orchestrator) rediscover(ctx context.Context) {
 	for _, n := range nodesResp.Nodes {
 		o.startNode(ctx, n) // no-op if already running
 	}
+
+	// Nodes that kept running are not re-examined by startNode, so a
+	// transport/encryption edit that changes the required kernel
+	// would otherwise only take effect on a process restart.
+	for _, n := range nodesResp.Nodes {
+		o.reevaluateNodeKernel(ctx, n)
+	}
+}
+
+// adoptWSForRunningNodes restarts node services whose push adapter
+// is not bound to the current shared WS client — nodes started
+// before WS became available (bound to nil) and nodes left bound to
+// a replaced client after a re-handshake. A running service cannot
+// be rebound: its PushClient is fixed when its control plane is
+// constructed and consumed once by Initial(), and the mailbox /
+// status registration happens inside Initial() too, so there is no
+// seam to wire push delivery into a live service. Restarting just
+// the affected services via the existing stop/start is the smallest
+// correct adoption path. Undrained state in the old mailbox is
+// dropped by the restart, which is safe: the restarted service
+// rebuilds from a fresh REST snapshot in Initial(), and WS state
+// arriving during the restart lands in the new mailbox and drains
+// right after.
+func (o *Orchestrator) adoptWSForRunningNodes(ctx context.Context) {
+	ws := o.wsClient()
+	if ws == nil {
+		return
+	}
+	for _, spec := range o.nodesWithStalePush(ws) {
+		nlog.Core().Info("machine: restarting node to adopt shared ws",
+			"node_id", spec.ID)
+		o.stopNode(spec.ID)
+		o.startNode(ctx, spec)
+	}
+}
+
+// nodesWithStalePush returns the specs of running nodes whose push
+// adapter is bound to a different client than ws (including nil).
+func (o *Orchestrator) nodesWithStalePush(ws *panel.WSClient) []panel.MachineNode {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var stale []panel.MachineNode
+	for _, h := range o.nodes {
+		if h.pushClient != ws {
+			stale = append(stale, h.spec)
+		}
+	}
+	return stale
+}
+
+// kernelCheckInterval throttles per-node kernel re-evaluation: a
+// running node's panel config is re-fetched at most this often.
+// The fetch is ETag-based, so an unchanged config costs a 304.
+const kernelCheckInterval = 10 * time.Minute
+
+// reevaluateNodeKernel restarts a running node's service if the
+// kernel required by its current panel config (transport / VLESS
+// encryption) differs from the kernel it was started with. Without
+// this, rediscover only diffs node IDs, and a node edited in place
+// keeps running the wrong kernel — failing every Reload against an
+// incompatible config — until the process restarts.
+func (o *Orchestrator) reevaluateNodeKernel(ctx context.Context, mn panel.MachineNode) {
+	o.mu.Lock()
+	h, ok := o.nodes[mn.ID]
+	if !ok {
+		o.mu.Unlock()
+		return
+	}
+	if time.Since(h.lastKernelCheck) < kernelCheckInterval {
+		o.mu.Unlock()
+		return
+	}
+	h.lastKernelCheck = time.Now()
+	runningKernel := h.kernelType
+	o.mu.Unlock()
+
+	if runningKernel == "" {
+		return
+	}
+
+	snap, err := o.client.ForNode(mn.ID).GetConfig()
+	if err != nil {
+		nlog.Core().Debug("machine: kernel re-evaluation fetch failed",
+			"node_id", mn.ID, "error", err)
+		return
+	}
+	if snap == nil {
+		return // 304: config unchanged since this client's first fetch
+	}
+	base := o.cfg.ExpandMachineNode(mn.ID, mn.Type).Kernel.Type
+	resolved, reason := model.ResolveKernelForNode(snap.Network, snap.Decryption, base)
+	if resolved == runningKernel {
+		return
+	}
+	nlog.Core().Info(fmt.Sprintf("machine: kernel requirement changed for node %d (%s→%s, reason=%s), restarting node service",
+		mn.ID, runningKernel, resolved, reason))
+	o.stopNode(mn.ID)
+	o.startNode(ctx, mn)
 }
 
 // ─── Machine status reporting ────────────────────────────────────────────
@@ -465,6 +699,7 @@ func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 
 // onWSStatus broadcasts WS connectivity changes to all registered nodes.
 func (o *Orchestrator) onWSStatus(status panel.WSStatusChange) {
+	o.noteWSStatus(status.Connected)
 	change := controlplane.StatusChange{Connected: status.Connected}
 	o.eventsMu.RLock()
 	defer o.eventsMu.RUnlock()
@@ -549,16 +784,11 @@ func (p *machineNodePush) SendDeviceReport(devices map[int][]string) error {
 	if p.ws == nil {
 		return fmt.Errorf("machine node push client: ws not connected")
 	}
-	payload := map[string]interface{}{
-		"node_id": p.nodeID,
-	}
-	// Flatten into the standard format with node_id wrapper.
-	strDevices := make(map[string][]string, len(devices))
-	for uid, ips := range devices {
-		strDevices[fmt.Sprintf("%d", uid)] = ips
-	}
-	payload["devices"] = strDevices
-	data, _ := json.Marshal(payload)
-	p.ws.SendRaw(panel.WSEventReportDevices, data)
-	return nil
+	// SendDeviceReportForNode marshals the same {node_id, devices}
+	// payload (the int user-ID keys encode as strings) and, unlike the
+	// fire-and-forget SendRaw, reports whether the message was actually
+	// queued — the service's device-report retry logic depends on that
+	// error and was previously defeated by this adapter always
+	// returning nil.
+	return p.ws.SendDeviceReportForNode(p.nodeID, devices)
 }

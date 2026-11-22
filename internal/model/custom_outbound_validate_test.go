@@ -148,3 +148,86 @@ func TestValidateCustomOutbounds_DeepFields(t *testing.T) {
 		})
 	}
 }
+
+// TestValidateWireGuardPeerEndpoints covers the audit finding that a
+// malformed wireguard peer endpoint port was silently swallowed by the
+// sing-box converter (port became 0); the model layer must reject it.
+func TestValidateWireGuardPeerEndpoints(t *testing.T) {
+	flat := func(peers any) []OutboundConfig {
+		return []OutboundConfig{{Tag: "w", Protocol: "wireguard", Settings: map[string]any{
+			"server": "1.1.1.1", "server_port": 51820, "private_key": "pk", "peers": peers,
+		}}}
+	}
+	cases := []struct {
+		name      string
+		outbounds []OutboundConfig
+		wantErr   string
+	}{
+		{
+			name:      "valid endpoint",
+			outbounds: flat([]any{map[string]any{"endpoint": "10.0.0.1:51820"}}),
+		},
+		{
+			name:      "valid ipv6 endpoint",
+			outbounds: flat([]any{map[string]any{"endpoint": "[2001:db8::1]:51820"}}),
+		},
+		{
+			name:      "peer without endpoint skipped",
+			outbounds: flat([]any{map[string]any{"address": "10.0.0.1", "port": 51820}}),
+		},
+		{
+			name:      "non-numeric port",
+			outbounds: flat([]any{map[string]any{"endpoint": "10.0.0.1:https"}}),
+			wantErr:   "peers[0].endpoint port",
+		},
+		{
+			name:      "port out of range",
+			outbounds: flat([]any{map[string]any{"endpoint": "10.0.0.1:70000"}}),
+			wantErr:   "peers[0].endpoint port",
+		},
+		{
+			name:      "missing port",
+			outbounds: flat([]any{map[string]any{"endpoint": "10.0.0.1"}}),
+			wantErr:   "is not a valid host:port",
+		},
+		{
+			name:      "empty host",
+			outbounds: flat([]any{map[string]any{"endpoint": ":51820"}}),
+			wantErr:   "empty host",
+		},
+		{
+			name:      "endpoint not a string",
+			outbounds: flat([]any{map[string]any{"endpoint": 51820}}),
+			wantErr:   "must be a non-empty host:port string",
+		},
+		{
+			name:      "peers not a list",
+			outbounds: flat("10.0.0.1:51820"),
+			wantErr:   "settings.peers must be a list",
+		},
+		{
+			name: "native peers-only shape validated",
+			outbounds: []OutboundConfig{{Tag: "w", Protocol: "wireguard", Settings: map[string]any{
+				"private_key": "pk",
+				"peers":       []any{map[string]any{"endpoint": "10.0.0.1:abc"}},
+			}}},
+			wantErr: "peers[0].endpoint port",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateCustomOutbounds(tc.outbounds)
+			if tc.wantErr == "" && err != nil {
+				t.Fatalf("expected no error, got %v", err)
+			}
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("unexpected error: %v", err)
+				}
+			}
+		})
+	}
+}

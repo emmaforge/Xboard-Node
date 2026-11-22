@@ -235,6 +235,30 @@ func (t *Tracker) FlushAliveIPs() map[int][]string {
 	return out
 }
 
+// PeekAliveIPs returns a fresh copy of the current alive-IP snapshot
+// together with its change hash, WITHOUT consuming anything: the
+// internal last-flushed hash and the restored-IP store are untouched,
+// so any number of consumers can peek the same snapshot. Each consumer
+// tracks the last hash it successfully delivered and re-peeks until its
+// send succeeds — unlike traffic deltas, a snapshot needs no
+// flush/restore cycle, because a failed send is retried simply by not
+// advancing the consumer's hash. The returned map never aliases tracker
+// state; callers may hold or mutate it.
+func (t *Tracker) PeekAliveIPs() (map[int][]string, string) {
+	s := t.live.Load()
+
+	out := make(map[int][]string, len(s.aliveIPs))
+	for uid, ips := range s.aliveIPs {
+		list := make([]string, 0, len(ips))
+		for ip := range ips {
+			list = append(list, ip)
+		}
+		sort.Strings(list)
+		out[uid] = list
+	}
+	return out, calcAliveIPsHash(s.aliveIPs)
+}
+
 // calcAliveIPsHash computes a deterministic hash for change detection.
 func calcAliveIPsHash(aliveIPs map[int]map[string]bool) string {
 	if len(aliveIPs) == 0 {

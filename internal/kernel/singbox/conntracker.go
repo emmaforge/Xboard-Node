@@ -210,6 +210,39 @@ func (t *ConnTracker) SetUserMap(m map[string]int) {
 	t.usersMu.Unlock()
 }
 
+// SeedCumulative folds previously harvested cumulative per-user
+// counters into this tracker. It is used on a full kernel Start: the
+// old instance's tracker is discarded, but the service layer computes
+// per-tick deltas from cumulative-since-Start values, so the new
+// tracker must start from the old totals — dropping them would both
+// lose the traffic accrued since the last tick and make the new,
+// smaller counters look like a counter reset. Because the seeded
+// totals are exactly the old tracker's final counters, the cumulative
+// sequence the service observes stays monotonic across the restart.
+func (t *ConnTracker) SeedCumulative(cum map[int][2]int64) {
+	if len(cum) == 0 {
+		return
+	}
+	t.usersMu.Lock()
+	defer t.usersMu.Unlock()
+	for uid, c := range cum {
+		if c[0] <= 0 && c[1] <= 0 {
+			continue
+		}
+		us, ok := t.users[uid]
+		if !ok {
+			us = &userStats{ips: make(map[string]int)}
+			t.users[uid] = us
+		}
+		if c[0] > 0 {
+			us.upload.Add(c[0])
+		}
+		if c[1] > 0 {
+			us.download.Add(c[1])
+		}
+	}
+}
+
 // UpdateGlobalDevices syncs global device state from panel.
 func (t *ConnTracker) UpdateGlobalDevices(users map[int][]string) {
 	t.globalMu.Lock()
