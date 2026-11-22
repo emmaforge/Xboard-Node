@@ -168,3 +168,21 @@ func TestValidateSingboxTransport(t *testing.T) {
 		}
 	}
 }
+
+// TestBuildInboundPanelWildcardKeepsDualStack guards the v1.0.3
+// regression: the panel hardcodes listen_ip="0.0.0.0" for every node,
+// and honoring it literally bound IPv4 only, dropping IPv6 on all
+// sing-box inbounds. The wildcard must stay "::" (dual-stack), while
+// a specific listen address is still honored.
+func TestBuildInboundPanelWildcardKeepsDualStack(t *testing.T) {
+	users := []model.UserSpec{{ID: 1, UUID: "11111111-1111-1111-1111-111111111111"}}
+	nc := &model.NodeSpec{
+		Protocol:   "vless",
+		ServerPort: 443,
+		ListenIP:   "0.0.0.0",
+	}
+	inbound := buildInbound(nc, users, kernel.TLSCert{})
+	if inbound["listen"] != "::" {
+		t.Fatalf("listen = %v, want :: for the panel 0.0.0.0 wildcard", inbound["listen"])
+	}
+}

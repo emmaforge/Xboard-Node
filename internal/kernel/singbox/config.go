@@ -532,10 +532,13 @@ func mergeCustomSingboxRoute(cfg M, customRoute map[string]any) {
 }
 
 func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
-	// Honor the panel-configured listen address like the xray kernel
-	// does; "::" (all interfaces) is only the fallback.
+	// Honor a specifically configured listen address like the xray
+	// kernel does. The Xboard panel, however, hardcodes listen_ip to
+	// "0.0.0.0" for every node (ServerService), and that wildcard must
+	// keep the historical dual-stack "::" bind: binding the literal
+	// "0.0.0.0" silently drops IPv6 (regression shipped in v1.0.3).
 	listen := "::"
-	if nc.ListenIP != "" {
+	if nc.ListenIP != "" && nc.ListenIP != "0.0.0.0" {
 		listen = nc.ListenIP
 	}
 	base := M{
