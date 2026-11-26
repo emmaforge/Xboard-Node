@@ -10,8 +10,8 @@ import (
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/include"
-	singJSON "github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing-box/option"
+	singJSON "github.com/sagernet/sing/common/json"
 
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/kernel"
@@ -957,10 +957,11 @@ func TestCompilePanelRouteRule_GeoIPAndGeoSite(t *testing.T) {
 	}
 }
 
-// TestBuildConfigBlockAds covers the built-in ad-blocking rule (v1.0.5):
-// with the .srs file present the config gains a rule_set reference and a
-// local rule_set under route; without the file the rule is skipped entirely
-// so a failed download can never take the node down (2026-11-27 incident).
+// TestBuildConfigBlockAds covers the built-in ad-blocking rules (v1.0.5,
+// stacked to three rule-sets in v1.0.7): with the .srs files present the
+// config gains one rule_set reference and one local rule_set under route
+// per file; a file that is missing is simply skipped, so a failed
+// download can never take the node down (2026-11-27 incident).
 func TestBuildConfigBlockAds(t *testing.T) {
 	nc := &panel.NodeConfig{
 		Protocol:   "shadowsocks",
@@ -981,9 +982,9 @@ func TestBuildConfigBlockAds(t *testing.T) {
 		}
 		return rules
 	}
-	hasAdsRule := func(rules []M) bool {
+	hasAdsRule := func(rules []M, tag string) bool {
 		for _, r := range rules {
-			if v, ok := r["rule_set"]; ok && v == "geosite-category-ads-all" {
+			if v, ok := r["rule_set"]; ok && v == tag {
 				if v, ok := r["outbound"]; ok && v == "block" {
 					return true
 				}
@@ -991,58 +992,93 @@ func TestBuildConfigBlockAds(t *testing.T) {
 		}
 		return false
 	}
+	tags := []string{"geosite-category-ads-all", "hagezi-normal", "chn-adrules"}
 
-	// File present: rule + local rule_set under route, placed after the
-	// two private-IP blocks.
+	// All three files present: 3 ads rules + 3 local rule_sets under
+	// route, placed after the two private-IP blocks.
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "geosite-category-ads-all.srs"), []byte("fake-srs"), 0o600); err != nil {
-		t.Fatal(err)
+	for _, file := range []string{"geosite-category-ads-all.srs", "hagezi-normal.srs", "chn-adrules.srs"} {
+		if err := os.WriteFile(filepath.Join(dir, file), []byte("fake-srs"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	kcfg := config.KernelConfig{LogLevel: "info", BlockAds: true, GeoDataDir: dir}
 	cfg := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
 	rules := routeRules(cfg)
-	if len(rules) != 3 {
-		t.Fatalf("rules: got %d, want 3 (2 private blocks + ads)", len(rules))
+	if len(rules) != 5 {
+		t.Fatalf("rules: got %d, want 5 (2 private blocks + 3 ads)", len(rules))
 	}
-	if !hasAdsRule(rules) {
-		t.Fatalf("ads rule missing: %+v", rules)
+	for _, tag := range tags {
+		if !hasAdsRule(rules, tag) {
+			t.Fatalf("ads rule missing for %s: %+v", tag, rules)
+		}
 	}
 	route := routeMap(cfg)
 	rs, ok := route["rule_set"].([]M)
-	if !ok || len(rs) != 1 {
-		t.Fatalf("route.rule_set: got %#v, want 1 entry", route["rule_set"])
+	if !ok || len(rs) != 3 {
+		t.Fatalf("route.rule_set: got %#v, want 3 entries", route["rule_set"])
 	}
-	assertMapValue(t, rs[0], "tag", "geosite-category-ads-all")
-	assertMapValue(t, rs[0], "type", "local")
-	assertMapValue(t, rs[0], "format", "binary")
+	for i, tag := range tags {
+		assertMapValue(t, rs[i], "tag", tag)
+		assertMapValue(t, rs[i], "type", "local")
+		assertMapValue(t, rs[i], "format", "binary")
+	}
 	assertMapValue(t, rs[0], "path", filepath.Join(dir, "geosite-category-ads-all.srs"))
+	assertMapValue(t, rs[1], "path", filepath.Join(dir, "hagezi-normal.srs"))
+	assertMapValue(t, rs[2], "path", filepath.Join(dir, "chn-adrules.srs"))
 	if _, ok := cfg["rule_set"]; ok {
 		t.Fatal("top-level rule_set emitted (must live under route)")
 	}
 
-	// File missing: no rule, no rule_set, no error.
+	// Only one file present: only its rule, the others skipped.
+	partialDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(partialDir, "geosite-category-ads-all.srs"), []byte("fake-srs"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kcfg = config.KernelConfig{LogLevel: "info", BlockAds: true, GeoDataDir: partialDir}
+	cfg = buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	rules = routeRules(cfg)
+	if len(rules) != 3 {
+		t.Fatalf("rules with one data file: got %d, want 3 (2 private blocks + 1 ads)", len(rules))
+	}
+	if !hasAdsRule(rules, "geosite-category-ads-all") {
+		t.Fatalf("ads rule missing for the present file: %+v", rules)
+	}
+	if hasAdsRule(rules, "hagezi-normal") || hasAdsRule(rules, "chn-adrules") {
+		t.Fatal("ads rule emitted for a missing data file")
+	}
+	rs, ok = routeMap(cfg)["rule_set"].([]M)
+	if !ok || len(rs) != 1 {
+		t.Fatalf("route.rule_set: got %#v, want 1 entry", routeMap(cfg)["rule_set"])
+	}
+
+	// Files missing: no rule, no rule_set, no error.
 	emptyDir := t.TempDir()
 	kcfg = config.KernelConfig{LogLevel: "info", BlockAds: true, GeoDataDir: emptyDir}
 	cfg = buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
 	rules = routeRules(cfg)
 	if len(rules) != 2 {
-		t.Fatalf("rules without data file: got %d, want 2 (private blocks only)", len(rules))
+		t.Fatalf("rules without data files: got %d, want 2 (private blocks only)", len(rules))
 	}
-	if hasAdsRule(rules) {
-		t.Fatal("ads rule emitted without its data file")
+	for _, tag := range tags {
+		if hasAdsRule(rules, tag) {
+			t.Fatalf("ads rule emitted for %s without its data file", tag)
+		}
 	}
 	if _, ok := cfg["rule_set"]; ok {
 		t.Fatal("top-level rule_set emitted (must live under route)")
 	}
 	if _, ok := routeMap(cfg)["rule_set"]; ok {
-		t.Fatal("route.rule_set emitted without its data file")
+		t.Fatal("route.rule_set emitted without its data files")
 	}
 
-	// Flag off: nothing, even with the file present.
+	// Flag off: nothing, even with the files present.
 	kcfg = config.KernelConfig{LogLevel: "info", GeoDataDir: dir}
 	cfg = buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
-	if hasAdsRule(routeRules(cfg)) {
-		t.Fatal("ads rule emitted with BlockAds off")
+	for _, tag := range tags {
+		if hasAdsRule(routeRules(cfg), tag) {
+			t.Fatalf("ads rule emitted for %s with BlockAds off", tag)
+		}
 	}
 	if _, ok := cfg["route"].(M)["rule_set"]; ok {
 		t.Fatal("route.rule_set emitted with BlockAds off")
@@ -1051,17 +1087,31 @@ func TestBuildConfigBlockAds(t *testing.T) {
 
 // TestBuildConfigBlockAdsRuleSetParses proves the BlockAds config is
 // accepted end-to-end by the pinned sing-box: same option parse Start()
-// makes, then box.New, which loads the local .srs rule-set file into the
-// router. The fixture is the real upstream .srs (testdata/), so a
-// malformed rule_set declaration or a broken file format fails here —
-// not on a live node.
+// makes, then box.New, which loads the local .srs rule-sets into the
+// router. The fixture is the real upstream .srs (testdata/), copied
+// under all three stacked file names, so a malformed rule_set
+// declaration or a broken file format fails here — not on a live node.
+// (The real hagezi/AdRules files are 1.4/1.9 MB and are not fixtures;
+// what this proves is the config shape with three local rule_sets.
+// Both real files were verified separately to parse and match with the
+// pinned fork's sing-box code, 2026-11-27.)
 func TestBuildConfigBlockAdsRuleSetParses(t *testing.T) {
 	nc := &panel.NodeConfig{
 		Protocol:   "shadowsocks",
 		ServerPort: 111,
 		Cipher:     "aes-128-gcm",
 	}
-	kcfg := config.KernelConfig{LogLevel: "info", BlockAds: true, GeoDataDir: "testdata"}
+	dir := t.TempDir()
+	fixture, err := os.ReadFile(filepath.Join("testdata", "geosite-category-ads-all.srs"))
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	for _, file := range []string{"geosite-category-ads-all.srs", "hagezi-normal.srs", "chn-adrules.srs"} {
+		if err := os.WriteFile(filepath.Join(dir, file), fixture, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kcfg := config.KernelConfig{LogLevel: "info", BlockAds: true, GeoDataDir: dir}
 	cfg := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
 	data, err := json.Marshal(cfg)
 	if err != nil {

@@ -169,6 +169,8 @@ func run(args []string) error {
 		return runKernel(args[1:])
 	case "block-ads":
 		return runBlockAds(args[1:])
+	case "update-ads":
+		return runUpdateAds(args[1:])
 	case "status":
 		return runStatus()
 	case "list":
@@ -218,6 +220,8 @@ func printUsage() {
   xbnode kernel <id> <singbox|xray>  切换指定实例的内核
   xbnode block-ads              列出各实例的去广告开关状态
   xbnode block-ads <id> <on|off>  开启/关闭指定实例的去广告
+  xbnode update-ads             强制更新全部已开启去广告的实例的广告规则数据
+  xbnode update-ads <id>        只强制更新指定实例的广告规则数据
   xbnode help                   显示本帮助
   xbnode status                 查看运行状态
   xbnode list [--output text|json]  列出全部实例

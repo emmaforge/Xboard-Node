@@ -62,32 +62,44 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	// Merge panel routes and static config routes
 	cfg["route"] = buildRoutes(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute))
 
-	// Built-in ad-blocking (v1.0.5, local flag kernel.block_ads). The ads
-	// rule is only emitted when its .srs data file is actually present,
-	// so a failed download can never take the node down (2026-11-27
-	// incident: a geosite rule without its data file killed nbnet-2006).
-	// sing-box 1.12 removed the legacy geosite.db, so the rule matches
-	// through a local .srs rule_set, not a geosite: field.
-	if kcfg.BlockAds && geodata.AdsRuleSetReady(geoDataDir(kcfg)) {
-		if route, ok := cfg["route"].(M); ok {
-			if rules, ok := route["rules"].([]M); ok {
-				route["rules"] = insertAfterPrivateBlocks(rules, []M{{
-					"rule_set": "geosite-category-ads-all",
-					"outbound": "block",
-				}})
+	// Built-in ad-blocking (v1.0.5, local flag kernel.block_ads). One
+	// block rule is emitted per stacked .srs rule-set whose data file
+	// is actually present (v1.0.7: SagerNet + hagezi-normal +
+	// chn-adrules), so a failed download can never take the node down
+	// (2026-11-27 incident: a geosite rule without its data file
+	// killed nbnet-2006) — a missing file is simply skipped and the
+	// remaining lists keep blocking. sing-box 1.12 removed the legacy
+	// geosite.db, so the rules match through local .srs rule_sets, not
+	// a geosite: field.
+	if kcfg.BlockAds {
+		if ready := geodata.ReadyAdsRuleSets(geoDataDir(kcfg)); len(ready) > 0 {
+			if route, ok := cfg["route"].(M); ok {
+				rules := make([]M, 0, len(ready))
+				sets := make([]M, 0, len(ready))
+				for _, rs := range ready {
+					rules = append(rules, M{
+						"rule_set": rs.Tag,
+						"outbound": "block",
+					})
+					sets = append(sets, M{
+						"tag":    rs.Tag,
+						"type":   "local",
+						"format": "binary",
+						"path":   rs.Path,
+					})
+				}
+				if existing, ok := route["rules"].([]M); ok {
+					route["rules"] = insertAfterPrivateBlocks(existing, rules)
+				}
+				// rule_set lives under "route" in this sing-box version,
+				// NOT at the top level — a top-level entry is rejected
+				// by the option parser ("unknown field rule_set") and
+				// the toggle would silently fail to start (caught by
+				// the parse test, 2026-11-27). Same placement as
+				// mergeCustomSingbox's custom rule_sets
+				// (route["rule_set"]).
+				route["rule_set"] = sets
 			}
-			// rule_set lives under "route" in this sing-box version, NOT
-			// at the top level — a top-level entry is rejected by the
-			// option parser ("unknown field rule_set") and the toggle
-			// would silently fail to start (caught by the parse test,
-			// 2026-11-27). Same placement as mergeCustomSingbox's
-			// custom rule_sets (route["rule_set"]).
-			route["rule_set"] = []M{{
-				"tag":    "geosite-category-ads-all",
-				"type":   "local",
-				"format": "binary",
-				"path":   geodata.AdsRuleSetPath(geoDataDir(kcfg)),
-			}}
 		}
 	}
 

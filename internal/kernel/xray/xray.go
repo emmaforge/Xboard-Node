@@ -915,6 +915,15 @@ func (x *Xray) ensureGeoData(nc *model.NodeSpec) {
 	if err := geodata.Ensure(dir, needIP, needSite, "xray"); err != nil {
 		nlog.Core().Warn("geo database unavailable", "error", err)
 	}
+	// Weekly ads refresh (v1.0.6): geosite.dat also backs the built-in
+	// ads rule on xray, so a stale copy is re-downloaded here on every
+	// Start when BlockAds is on. A failed refresh only warns — the old
+	// file stays and the rule keeps working.
+	if x.cfg.BlockAds {
+		if _, err := geodata.RefreshAdsData(dir, "xray", false); err != nil {
+			nlog.Core().Warn("ads data refresh failed, keeping old rules", "error", err)
+		}
+	}
 	// Process-global state: only write it when it actually changes,
 	// not on every Start.
 	if os.Getenv("XRAY_LOCATION_ASSET") != dir {

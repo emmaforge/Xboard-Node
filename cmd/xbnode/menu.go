@@ -21,11 +21,13 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/kernel/geodata"
 )
 
 // menuRestartService 是切换内核后重启服务的操作，抽成变量只为让
@@ -94,6 +96,7 @@ func printMenu(out io.Writer) {
 		{14, "关闭开机自启", "取消 xboard-node 开机自启"},
 		{15, "删除实例", "删除一个已绑定的节点/机器实例"},
 		{16, "去广告开关", "查看当前状态并一键开启/关闭广告拦截（双内核生效，需重启）"},
+		{17, "更新广告规则", "强制重新下载广告规则数据（仅已开启去广告的实例，规则变了才重启）"},
 		{0, "退出菜单", ""},
 	}
 	for _, it := range menuItems {
@@ -108,7 +111,10 @@ func printMenu(out io.Writer) {
 	color := menuOutputIsTerminal(out)
 	fmt.Fprintf(out, "xboard-node 状态：%s\n", colorizeStatusValue(status, color))
 	fmt.Fprintf(out, "是否开机自启：%s\n", colorizeAutostartValue(autostart, color))
-	fmt.Fprint(out, "请输入选项编号 [0-16]：")
+	for _, line := range blockAdsStatusLines(defaultConfigPath, color) {
+		fmt.Fprintln(out, line)
+	}
+	fmt.Fprint(out, "请输入选项编号 [0-17]：")
 }
 
 // displayWidth 返回字符串在终端里占的列数：中文及全角字符算 2 列，
@@ -200,6 +206,50 @@ func colorizeAutostartValue(autostart string, color bool) string {
 		return "\x1b[32m是\x1b[0m"
 	}
 	return "\x1b[31m否\x1b[0m"
+}
+
+// colorizeBlockAdsValue 给去广告状态值上色：开启绿，关闭红，
+// 与开机自启的着色一致。color 为 false 时原样返回。
+func colorizeBlockAdsValue(state string, color bool) string {
+	if !color {
+		return state
+	}
+	if state == "开启" {
+		return "\x1b[32m开启\x1b[0m"
+	}
+	return "\x1b[31m关闭\x1b[0m"
+}
+
+// blockAdsStatusLines 读出各实例的去广告开关状态，供菜单底部展示，
+// 与“是否开机自启”那一行并列。配置文件读不到（未安装/未绑定）时
+// 返回空，不在菜单里显示误导信息；多实例时每行带实例 ID。
+func blockAdsStatusLines(path string, color bool) []string {
+	root, err := loadWritableRootConfig(path)
+	if err != nil {
+		return nil
+	}
+	instances, err := root.NormalizeInstances()
+	if err != nil || len(instances) == 0 {
+		return nil
+	}
+	lines := make([]string, 0, len(instances))
+	for _, inst := range instances {
+		state := "关闭"
+		if inst.Kernel.BlockAds {
+			state = "开启"
+		}
+		state = colorizeBlockAdsValue(state, color)
+		if len(instances) == 1 {
+			lines = append(lines, "去广告："+state)
+			continue
+		}
+		id, _ := inst.AutoInstanceID()
+		if id == "" {
+			id = inst.InstanceID
+		}
+		lines = append(lines, fmt.Sprintf("去广告 [%s]：%s", id, state))
+	}
+	return lines
 }
 
 // serviceStatusLine 查询服务的运行状态与开机自启状态，供菜单底部展示。
@@ -365,8 +415,12 @@ func runMenuLoop(in *bufio.Reader, out io.Writer) error {
 			if err := menuToggleBlockAds(in, out); err != nil {
 				fmt.Fprintf(out, "操作失败：%v\n", err)
 			}
+		case "17":
+			if err := menuUpdateAds(in, out); err != nil {
+				fmt.Fprintf(out, "操作失败：%v\n", err)
+			}
 		default:
-			fmt.Fprintln(out, "无效的选择，请输入 0-16 的编号。")
+			fmt.Fprintln(out, "无效的选择，请输入 0-17 的编号。")
 			continue
 		}
 		if err := pauseForMenu(in, out); err != nil {
@@ -848,6 +902,200 @@ func runBlockAds(args []string) error {
 		return nil
 	}
 	fmt.Printf("instance %s block-ads %s, service restarted\n", instanceID, raw)
+	return nil
+}
+
+// adsGeoDir 按 daemon 的口径解析实例的 geo 数据目录：显式 geo_data_dir
+// 优先，其次 config_dir，最后取配置文件所在目录（标准安装下就是
+// /etc/xboard-node，与 daemon 的默认 ConfigDir 一致）。
+func adsGeoDir(inst config.Config, configPath string) string {
+	if inst.Kernel.GeoDataDir != "" {
+		return inst.Kernel.GeoDataDir
+	}
+	if inst.Kernel.ConfigDir != "" {
+		return inst.Kernel.ConfigDir
+	}
+	return filepath.Dir(configPath)
+}
+
+// updateAdsAt 强制重新下载一个实例的广告规则数据，规则内容真的变了
+// 才调用 restart 重启服务。去广告未开启的实例直接报错：文件在那
+// 里用不上，没什么可更新的。path 与 restart 可注入，便于测试。
+func updateAdsAt(path, instanceID string, restart func() error) (bool, error) {
+	root, err := loadWritableRootConfig(path)
+	if err != nil {
+		return false, fmt.Errorf("read config file: %w", err)
+	}
+	instances, err := root.NormalizeInstances()
+	if err != nil {
+		return false, fmt.Errorf("normalize config: %w", err)
+	}
+	var target *config.Config
+	if instanceID == "" && len(instances) == 1 {
+		target = instances[0]
+	} else {
+		for _, inst := range instances {
+			autoID, _ := inst.AutoInstanceID()
+			if inst.InstanceID == instanceID || autoID == instanceID {
+				target = inst
+				break
+			}
+		}
+	}
+	if target == nil {
+		return false, fmt.Errorf("instance not found: %s", instanceID)
+	}
+	if !target.Kernel.BlockAds {
+		return false, fmt.Errorf("instance %s has block-ads off, nothing to update", instanceID)
+	}
+	dir := adsGeoDir(*target, path)
+	if dir == "" {
+		return false, fmt.Errorf("instance %s has no geo data dir", instanceID)
+	}
+	changed, err := geodata.RefreshAdsData(dir, target.Kernel.Type, true)
+	if err != nil {
+		return false, err
+	}
+	if !changed {
+		return false, nil
+	}
+	if restart != nil {
+		if err := restart(); err != nil {
+			return true, fmt.Errorf("ads data updated but service restart failed: %w", err)
+		}
+	}
+	return true, nil
+}
+
+// runUpdateAds 是 `xbnode update-ads` 子命令：强制重新下载广告规则数据。
+//
+//	xbnode update-ads                更新全部已开启去广告的实例
+//	xbnode update-ads <instance-id>  只更新指定实例
+func runUpdateAds(args []string) error {
+	if len(args) > 1 {
+		return errors.New("usage: xbnode update-ads [<instance-id>]")
+	}
+	if err := ensureRoot("update-ads"); err != nil {
+		return err
+	}
+	if len(args) == 1 {
+		changed, err := updateAdsAt(defaultConfigPath, args[0], menuRestartService)
+		if err != nil {
+			return err
+		}
+		if !changed {
+			fmt.Printf("instance %s ads data already up to date\n", args[0])
+			return nil
+		}
+		fmt.Printf("instance %s ads data updated, service restarted\n", args[0])
+		return nil
+	}
+	root, err := loadWritableRootConfig(defaultConfigPath)
+	if err != nil {
+		return err
+	}
+	instances, err := root.NormalizeInstances()
+	if err != nil {
+		return err
+	}
+	if len(instances) == 0 {
+		return errors.New("no instances configured")
+	}
+	updated := 0
+	for _, inst := range instances {
+		id, _ := inst.AutoInstanceID()
+		if id == "" {
+			id = inst.InstanceID
+		}
+		if !inst.Kernel.BlockAds {
+			fmt.Printf("%s\tblock-ads off, skipped\n", id)
+			continue
+		}
+		changed, err := updateAdsAt(defaultConfigPath, id, nil)
+		if err != nil {
+			fmt.Printf("%s\tupdate failed: %v\n", id, err)
+			continue
+		}
+		if changed {
+			updated++
+			fmt.Printf("%s\tupdated\n", id)
+		} else {
+			fmt.Printf("%s\talready up to date\n", id)
+		}
+	}
+	// 只重启一次：上面按实例更新时不逐个重启。
+	if updated > 0 {
+		if err := menuRestartService(); err != nil {
+			return fmt.Errorf("ads data updated but service restart failed: %w", err)
+		}
+		fmt.Printf("ads data updated for %d instance(s), service restarted\n", updated)
+		return nil
+	}
+	fmt.Println("ads data already up to date")
+	return nil
+}
+
+// menuUpdateAds 是菜单第 17 项：强制更新广告规则数据。只对已开启
+// 去广告的实例有效；规则内容没变就不重启。
+func menuUpdateAds(in *bufio.Reader, out io.Writer) error {
+	root, err := loadWritableRootConfig(defaultConfigPath)
+	if err != nil {
+		return err
+	}
+	instances, err := root.NormalizeInstances()
+	if err != nil {
+		return err
+	}
+	if len(instances) == 0 {
+		return errors.New("no instances configured")
+	}
+	on := make([]*config.Config, 0, len(instances))
+	for _, inst := range instances {
+		if inst.Kernel.BlockAds {
+			on = append(on, inst)
+		}
+	}
+	if len(on) == 0 {
+		fmt.Fprintln(out, "没有已开启去广告的实例，先用第 16 项打开去广告开关。")
+		return nil
+	}
+	for _, inst := range on {
+		id, _ := inst.AutoInstanceID()
+		if id == "" {
+			id = inst.InstanceID
+		}
+		fmt.Fprintf(out, "  %s（%s）\n", id, instanceMode(*inst))
+	}
+	var instanceID string
+	if len(on) == 1 {
+		id, _ := on[0].AutoInstanceID()
+		if id == "" {
+			id = on[0].InstanceID
+		}
+		instanceID = id
+	} else {
+		instanceID, err = promptString(in, out, "请输入要更新的实例 ID", true, "", nil)
+		if err != nil {
+			return err
+		}
+	}
+	ok, err := confirm(in, out, fmt.Sprintf("确认更新实例 %s 的广告规则吗？规则有变化时服务会自动重启", instanceID))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		fmt.Fprintln(out, "已取消。")
+		return nil
+	}
+	changed, err := updateAdsAt(defaultConfigPath, instanceID, menuRestartService)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		fmt.Fprintf(out, "实例 %s 的广告规则已是最新，无需更新。\n", instanceID)
+		return nil
+	}
+	fmt.Fprintf(out, "实例 %s 的广告规则已更新，服务已重启。\n", instanceID)
 	return nil
 }
 

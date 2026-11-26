@@ -1,6 +1,7 @@
 package geodata
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -18,8 +19,11 @@ const (
 	singboxGeoIPURL   = "https://github.com/SagerNet/sing-geoip/releases/latest/download/geoip.db"
 	singboxGeoSiteURL = "https://github.com/SagerNet/sing-geosite/releases/latest/download/geosite.db"
 	xrayGeoIPURL      = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat"
-	xrayGeoSiteURL    = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
 )
+
+// xrayGeoSiteURL is a var (not const) so tests can point it at a local
+// httptest server instead of the network — same reason as AdsRuleSetURL.
+var xrayGeoSiteURL = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
 
 // AdsRuleSetFile is the sing-box .srs rule-set backing the built-in
 // ad-blocking rule (v1.0.5). sing-box 1.12 removed the legacy geosite.db,
@@ -31,6 +35,90 @@ const AdsRuleSetFile = "geosite-category-ads-all.srs"
 // AdsRuleSetURL is a var (not const) so tests can point it at a local
 // httptest server instead of the network.
 var AdsRuleSetURL = "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs"
+
+// HageziRuleSetFile / HageziRuleSetURL and AdRulesRuleSetFile /
+// AdRulesRuleSetURL are the two community ad-blocking lists stacked
+// next to the SagerNet one (v1.0.7). The SagerNet list is only 909
+// entries — measured 2026-11-27 it covers 0.2% of Loyalsoldier's
+// category-ads-all — while these two are the big maintained DNS
+// blocklists other sing-box users actually use, converted to .srs and
+// re-published daily by razaxq/dns-blocklists-sing-box:
+//   - hagezi-normal: HaGeZi Multi NORMAL, ~180k AdGuard rules
+//   - chn-adrules: AdRules, the domestic list, ~215k AdGuard rules
+//
+// All three are fetched from fixed URLs, so the weekly auto-update
+// keeps working with no self-hosted rebuild pipeline (the 2026-11-27
+// concern about a hand-compiled .srs going stale).
+const HageziRuleSetFile = "hagezi-normal.srs"
+
+// HageziRuleSetURL is a var (not const) so tests can point it at a local
+// httptest server instead of the network.
+var HageziRuleSetURL = "https://raw.githubusercontent.com/razaxq/dns-blocklists-sing-box/rule-set/hagezi-normal.srs"
+
+const AdRulesRuleSetFile = "chn-adrules.srs"
+
+// AdRulesRuleSetURL is a var (not const) so tests can point it at a local
+// httptest server instead of the network.
+var AdRulesRuleSetURL = "https://raw.githubusercontent.com/razaxq/dns-blocklists-sing-box/rule-set/chn-adrules.srs"
+
+// AdsRuleSet is one stacked sing-box ad-blocking rule-set: the tag used
+// in the sing-box config, the file name under the geo data dir, the
+// download URL, and the local path (filled in by ReadyAdsRuleSets).
+type AdsRuleSet struct {
+	Tag  string
+	File string
+	URL  string
+	Path string
+}
+
+// SingboxAdsRuleSets is the stacked ad-blocking data for the sing-box
+// kernel, in the order the block rules are emitted. The URLs are read
+// from the vars at call time so tests can point them at a local server.
+// The three lists overlap but none covers everything on its own:
+// SagerNet is the only one with pangle.cn, hagezi covers the foreign
+// lists best, AdRules covers the domestic ones — so they stack instead
+// of replacing each other.
+func SingboxAdsRuleSets() []AdsRuleSet {
+	return []AdsRuleSet{
+		{Tag: "geosite-category-ads-all", File: AdsRuleSetFile, URL: AdsRuleSetURL},
+		{Tag: "hagezi-normal", File: HageziRuleSetFile, URL: HageziRuleSetURL},
+		{Tag: "chn-adrules", File: AdRulesRuleSetFile, URL: AdRulesRuleSetURL},
+	}
+}
+
+// ReadyAdsRuleSets returns the stacked sing-box ads rule-sets whose
+// data files are present and non-empty, with their local paths filled
+// in — only these get a block rule. A file that failed to download is
+// simply skipped, never fatal (2026-11-27 incident: a rule without its
+// data file took nbnet-2006 down).
+func ReadyAdsRuleSets(dir string) []AdsRuleSet {
+	ready := make([]AdsRuleSet, 0, 3)
+	for _, rs := range SingboxAdsRuleSets() {
+		if FileReady(dir, rs.File) {
+			rs.Path = filepath.Join(dir, rs.File)
+			ready = append(ready, rs)
+		}
+	}
+	return ready
+}
+
+// AdsRuleSetPathFor returns the local path of one stacked ads rule-set
+// file.
+func AdsRuleSetPathFor(dir, file string) string {
+	return filepath.Join(dir, file)
+}
+
+// AdsRuleSetMaxAge is how old the ad-blocking data may get before it is
+// re-downloaded (v1.0.6: weekly auto-update). The daemon checks every
+// hour and restarts the kernel when a refresh actually changes the file;
+// kernel starts also refresh a stale file. A stale file is never a
+// failure: if the re-download fails, the old file stays and the node
+// keeps blocking with the old rules.
+const AdsRuleSetMaxAge = 7 * 24 * time.Hour
+
+// XrayGeoSiteFile is the xray geo database backing the built-in
+// ad-blocking rule (xray reads the category natively from geosite.dat).
+const XrayGeoSiteFile = "geosite.dat"
 
 // AdsRuleSetPath returns the local path of the ads rule-set file.
 func AdsRuleSetPath(dir string) string {
@@ -51,14 +139,85 @@ func FileReady(dir, name string) bool {
 	return err == nil && fi.Size() > 0
 }
 
-// EnsureAdsRuleSet downloads the ads rule-set file when it is missing or
-// empty. A failed download returns an error; callers must warn and carry
-// on without the ads rule instead of failing the node.
+// EnsureAdsRuleSet downloads the stacked ads rule-set files when they
+// are missing, empty or older than AdsRuleSetMaxAge. A failed download
+// returns an error; callers must warn and carry on with the files that
+// are there (or without the ads rules when there is no file at all)
+// instead of failing the node. One file failing does not stop the
+// others from being fetched — the first error is returned.
 func EnsureAdsRuleSet(dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create geo_data_dir %q: %w", dir, err)
 	}
-	return ensureFile(dir, AdsRuleSetFile, AdsRuleSetURL)
+	var firstErr error
+	for _, rs := range SingboxAdsRuleSets() {
+		if err := ensureFile(dir, rs.File, rs.URL, AdsRuleSetMaxAge, false); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+// RefreshAdsData re-downloads the ad-blocking data for kernelType
+// ("singbox" or "xray") when it is missing, empty or older than
+// AdsRuleSetMaxAge; force ignores the age. For sing-box it refreshes
+// all three stacked rule-sets; for xray the single geosite.dat. It
+// reports whether any file content actually changed, so callers restart
+// the kernel only when the rules really changed — a no-op upstream
+// never interrupts traffic. A failed download keeps the old file and
+// is reported, but it does not stop the other files from refreshing
+// and does not hide a change that did happen.
+func RefreshAdsData(dir, kernelType string, force bool) (bool, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return false, fmt.Errorf("create geo_data_dir %q: %w", dir, err)
+	}
+	if kernelType == "xray" {
+		return refreshOneFile(dir, XrayGeoSiteFile, xrayGeoSiteURL, force)
+	}
+	changed := false
+	var firstErr error
+	for _, rs := range SingboxAdsRuleSets() {
+		ok, err := refreshOneFile(dir, rs.File, rs.URL, force)
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		changed = changed || ok
+	}
+	return changed, firstErr
+}
+
+// refreshOneFile re-downloads a single geo data file when missing, empty
+// or stale (or always when force) and reports whether its content
+// actually changed. A failed download keeps the old file.
+func refreshOneFile(dir, name, url string, force bool) (bool, error) {
+	dst := filepath.Join(dir, name)
+	oldSum, _ := fileSHA256(dst)
+	if err := ensureFile(dir, name, url, AdsRuleSetMaxAge, force); err != nil {
+		return false, err
+	}
+	newSum, err := fileSHA256(dst)
+	if err != nil {
+		return false, fmt.Errorf("read refreshed geo database %q: %w", dst, err)
+	}
+	if oldSum == nil {
+		return true, nil // newly created: the kernel must load it
+	}
+	return !bytes.Equal(oldSum, newSum), nil
+}
+
+func fileSHA256(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return nil, err
+	}
+	return h.Sum(nil), nil
 }
 
 var httpClient = &http.Client{Timeout: 10 * time.Minute}
@@ -99,7 +258,7 @@ func Ensure(dir string, needGeoIP, needGeoSite bool, kernelType string) error {
 
 	var firstErr error
 	for _, f := range files {
-		if err := ensureFile(dir, f.name, f.url); err != nil {
+		if err := ensureFile(dir, f.name, f.url, 0, false); err != nil {
 			nlog.Core().Warn("geo database auto-download failed", "file", f.name, "error", err)
 			if firstErr == nil {
 				firstErr = err
@@ -109,19 +268,28 @@ func Ensure(dir string, needGeoIP, needGeoSite bool, kernelType string) error {
 	return firstErr
 }
 
-func ensureFile(dir, name, url string) error {
+func ensureFile(dir, name, url string, maxAge time.Duration, force bool) error {
 	dst := filepath.Join(dir, name)
-	if fi, err := os.Stat(dst); err == nil {
-		// An empty file can only be a truncated/corrupt download, so
-		// re-download it instead of treating it as a valid database.
-		// (Non-empty pre-existing files are still kept as-is: geo data
-		// has no version channel to re-validate against on every start,
-		// and re-downloading on every start would hammer upstream.)
-		if fi.Size() > 0 {
+	fi, statErr := os.Stat(dst)
+	if !force && statErr == nil && fi.Size() > 0 {
+		// Fresh enough: keep it. maxAge <= 0 means "no age limit"
+		// (the missing-only behaviour for non-ads geo files, whose
+		// callers never pass a max age).
+		if maxAge <= 0 || time.Since(fi.ModTime()) < maxAge {
 			return nil
 		}
 	}
-	nlog.Core().Info("geo database missing, downloading automatically", "file", name, "url", url)
+	// Missing, empty, stale or forced: (re-)download. atomicDownload
+	// writes to a temp file and renames into place, so a failed
+	// download never touches the existing file.
+	reason := "missing, downloading automatically"
+	switch {
+	case force:
+		reason = "refresh forced, re-downloading"
+	case statErr == nil && fi.Size() > 0:
+		reason = "stale, re-downloading"
+	}
+	nlog.Core().Info("geo database "+reason, "file", name, "url", url)
 	if err := atomicDownload(dst, url); err != nil {
 		return err
 	}

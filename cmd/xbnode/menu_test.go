@@ -3,12 +3,16 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/kernel/geodata"
 )
 
 func runMenuWithInput(t *testing.T, input string) string {
@@ -300,10 +304,10 @@ func TestMenuPromptRange(t *testing.T) {
 	if err := runMenuLoop(in, &out); err != nil {
 		t.Fatalf("runMenuLoop: %v", err)
 	}
-	if !strings.Contains(out.String(), "请输入选项编号 [0-16]：") {
-		t.Errorf("prompt range not updated to [0-16]:\n%s", out.String())
+	if !strings.Contains(out.String(), "请输入选项编号 [0-17]：") {
+		t.Errorf("prompt range not updated to [0-17]:\n%s", out.String())
 	}
-	for _, want := range []string{"13. 开启开机自启", "14. 关闭开机自启", "15. 删除实例", "16. 去广告开关"} {
+	for _, want := range []string{"13. 开启开机自启", "14. 关闭开机自启", "15. 删除实例", "16. 去广告开关", "17. 更新广告规则"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("menu output missing %q:\n%s", want, out.String())
 		}
@@ -492,5 +496,160 @@ kernel:
 	}
 	if !root.Config.Kernel.BlockAds {
 		t.Fatalf("flag after reload = %v", root.Config.Kernel)
+	}
+}
+
+// TestUpdateAdsAt covers the manual refresh (v1.0.6): force-downloads
+// the ads data, restarts only when the content actually changed, and
+// refuses instances with block-ads off.
+func TestUpdateAdsAt(t *testing.T) {
+	geoDir := t.TempDir()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yml")
+	cfg := fmt.Sprintf(`instances:
+  - panel:
+      url: https://panel.example.com
+      node_id: 7
+    kernel:
+      type: singbox
+      config_dir: %s
+      block_ads: true
+`, geoDir)
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	content := "srs-v1"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// No .sha256 sidecar: the SagerNet rule-set branch publishes
+		// none, so the sidecar request must 404 (a 200 with the data
+		// itself would be parsed as a checksum and fail the download).
+		if strings.HasSuffix(r.URL.Path, ".sha256") {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(content))
+	}))
+	defer srv.Close()
+	old1, old2, old3 := geodata.AdsRuleSetURL, geodata.HageziRuleSetURL, geodata.AdRulesRuleSetURL
+	geodata.AdsRuleSetURL = srv.URL + "/geosite-category-ads-all.srs"
+	geodata.HageziRuleSetURL = srv.URL + "/hagezi-normal.srs"
+	geodata.AdRulesRuleSetURL = srv.URL + "/chn-adrules.srs"
+	defer func() { geodata.AdsRuleSetURL, geodata.HageziRuleSetURL, geodata.AdRulesRuleSetURL = old1, old2, old3 }()
+
+	restarts := 0
+	restart := func() error { restarts++; return nil }
+
+	// Missing files: all three download, changed, 1 restart.
+	changed, err := updateAdsAt(path, "", restart)
+	if err != nil || !changed {
+		t.Fatalf("first update: changed=%v err=%v", changed, err)
+	}
+	if restarts != 1 {
+		t.Fatalf("expected 1 restart, got %d", restarts)
+	}
+	for _, file := range []string{geodata.AdsRuleSetFile, geodata.HageziRuleSetFile, geodata.AdRulesRuleSetFile} {
+		if got, _ := os.ReadFile(filepath.Join(geoDir, file)); string(got) != "srs-v1" {
+			t.Fatalf("%s content = %q, want srs-v1", file, got)
+		}
+	}
+
+	// Same content: forced download but unchanged, no restart.
+	changed, err = updateAdsAt(path, "", restart)
+	if err != nil || changed {
+		t.Fatalf("identical update: changed=%v err=%v", changed, err)
+	}
+	if restarts != 1 {
+		t.Fatalf("expected still 1 restart, got %d", restarts)
+	}
+
+	// Upstream changed: changed, restart again.
+	content = "srs-v2"
+	changed, err = updateAdsAt(path, "", restart)
+	if err != nil || !changed {
+		t.Fatalf("changed update: changed=%v err=%v", changed, err)
+	}
+	if restarts != 2 {
+		t.Fatalf("expected 2 restarts, got %d", restarts)
+	}
+}
+
+// TestUpdateAdsAtBlockAdsOff: an instance with block-ads off has nothing
+// to update — updateAdsAt must refuse instead of downloading a file the
+// kernel never uses.
+func TestUpdateAdsAtBlockAdsOff(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yml")
+	cfg := `instances:
+  - panel:
+      url: https://panel.example.com
+      node_id: 7
+    kernel:
+      type: singbox
+      config_dir: /tmp/x
+`
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := updateAdsAt(path, "", nil); err == nil || !strings.Contains(err.Error(), "block-ads off") {
+		t.Fatalf("expected block-ads-off error, got %v", err)
+	}
+}
+
+// TestBlockAdsStatusLines covers the menu footer line (v1.0.6): one line
+// for a single instance, one line per instance with IDs for several,
+// and nothing at all when the config cannot be read.
+func TestBlockAdsStatusLines(t *testing.T) {
+	if lines := blockAdsStatusLines(filepath.Join(t.TempDir(), "nope.yml"), false); len(lines) != 0 {
+		t.Fatalf("missing config: lines = %v, want none", lines)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yml")
+	cfg := `instances:
+  - panel:
+      url: https://panel.example.com
+      node_id: 7
+    kernel:
+      type: singbox
+      block_ads: true
+`
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lines := blockAdsStatusLines(path, false)
+	if len(lines) != 1 || lines[0] != "去广告：开启" {
+		t.Fatalf("single on: lines = %v", lines)
+	}
+
+	cfg2 := `instances:
+  - panel:
+      url: https://panel.example.com
+      node_id: 7
+    kernel:
+      type: singbox
+      block_ads: true
+  - panel:
+      url: https://panel.example.com
+      node_id: 8
+    kernel:
+      type: singbox
+      block_ads: false
+`
+	if err := os.WriteFile(path, []byte(cfg2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lines = blockAdsStatusLines(path, false)
+	if len(lines) != 2 {
+		t.Fatalf("two instances: lines = %v", lines)
+	}
+	joined := strings.Join(lines, "\n")
+	if !strings.Contains(joined, "开启") || !strings.Contains(joined, "关闭") {
+		t.Fatalf("two instances: lines = %v", lines)
+	}
+	for _, line := range lines {
+		if !strings.HasPrefix(line, "去广告 [") {
+			t.Fatalf("multi-instance line missing id: %q", line)
+		}
 	}
 }

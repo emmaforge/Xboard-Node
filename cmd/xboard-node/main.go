@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/kernel/geodata"
 	"github.com/cedar2025/xboard-node/internal/machine"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 	"github.com/cedar2025/xboard-node/internal/panel"
@@ -125,6 +126,11 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 
 		reloadCh := make(chan *config.RootConfig, 1)
 
+		// refreshCh fires when the weekly ads refresh actually changes
+		// a data file (v1.0.6); the services restart to load the new
+		// rules, exactly like a config reload.
+		refreshCh := make(chan struct{}, 1)
+
 		watcher, err := config.WatchConfigRoot(ctx, configPath, func(newCfg *config.RootConfig) {
 			select {
 			case reloadCh <- newCfg:
@@ -169,6 +175,57 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 			// listener, so a failed rebind keeps the old endpoint.
 			startHealth(instances[0].HealthPort)
 		}
+
+		// Weekly ads refresh (v1.0.6): once an hour, re-download the
+		// ads data for BlockAds instances when it is older than 7 days.
+		// The kernel is restarted only when a download actually changes
+		// a file, so a no-op upstream never interrupts traffic. A
+		// failed download only warns — the node keeps blocking with
+		// the old rules.
+		go func() {
+			ticker := time.NewTicker(time.Hour)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					changed := false
+					for _, inst := range instances {
+						if !inst.Kernel.BlockAds {
+							continue
+						}
+						dir := inst.Kernel.GeoDataDir
+						if dir == "" {
+							dir = inst.Kernel.ConfigDir
+						}
+						if dir == "" {
+							continue
+						}
+						// A refresh can report both a change AND an error
+						// now (v1.0.7 stacks three rule-set files from two
+						// hosts: one may update while another fails). The
+						// change still counts — the kernel must load the
+						// new rules — the error only warns.
+						ok, err := geodata.RefreshAdsData(dir, inst.Kernel.Type, false)
+						if err != nil {
+							nlog.Core().Warn("ads data refresh failed, keeping old rules", "instance", inst.InstanceID, "error", err)
+						}
+						if ok {
+							nlog.Core().Info("ads data updated", "instance", inst.InstanceID)
+							changed = true
+						}
+					}
+					if changed {
+						select {
+						case refreshCh <- struct{}{}:
+						default:
+						}
+						return
+					}
+				}
+			}
+		}()
 
 		// Buffer for one error per running service, not per instance:
 		// a single instance in multi-node mode runs len(nodes)
@@ -240,24 +297,29 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 		}
 		go func() { wg.Wait(); close(doneCh) }()
 
+		// shutdown waits for the running services to stop (bounded),
+		// shared by the config-reload and ads-refresh restart paths.
+		// On timeout the restart still proceeds; the old services'
+		// contexts are already cancelled, so they finish exiting on
+		// their own.
+		shutdown := func() {
+			cancel()
+			select {
+			case <-doneCh:
+			case <-time.After(15 * time.Second):
+				nlog.Core().Error("service shutdown timed out after 15s, proceeding with restart; old services may still be stopping")
+			}
+		}
+
 		var newRoot *config.RootConfig
 		select {
 		case newRoot = <-reloadCh:
 			nlog.Core().Info("config changed, restarting all services...")
-			cancel()
-			// Bounded wait, same 15s ceiling as the signal path:
-			// an unbounded wait here could hang the reload forever
-			// if a service ignores cancellation, and a signal
-			// arriving mid-reload would otherwise force-exit the
-			// process while the replacement services are starting.
-			// On timeout the restart still proceeds; the old
-			// services' contexts are already cancelled, so they
-			// finish exiting on their own.
-			select {
-			case <-doneCh:
-			case <-time.After(15 * time.Second):
-				nlog.Core().Error("reload shutdown timed out after 15s, proceeding with restart; old services may still be stopping")
-			}
+			shutdown()
+		case <-refreshCh:
+			nlog.Core().Info("ads data updated, restarting all services to apply the new rules...")
+			newRoot = root
+			shutdown()
 		case <-doneCh:
 		}
 
