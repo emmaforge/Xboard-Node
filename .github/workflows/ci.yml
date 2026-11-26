@@ -75,6 +75,11 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Full history: the release-notes step below diffs this push
+          # against the previous dev HEAD, which needs more than the
+          # default shallow clone.
+          fetch-depth: 0
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -91,11 +96,42 @@ jobs:
           for f in xboard-node-linux-amd64 xboard-node-linux-arm64 xbnode-linux-amd64 xbnode-linux-arm64; do
             sha256sum "$f" > "$f.sha256"
           done
+      # Write what this push fixed into the rolling "dev" release page.
+      # The push event carries before/after SHAs, so the log range is
+      # exactly this push's commits. The release body is replaced on
+      # every push (append_body defaults to false); the release itself
+      # stays one rolling "dev" release, only its notes change.
+      - name: Generate release notes
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+        run: |
+          set -euo pipefail
+          if [ -n "${PUSH_BEFORE:-}" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$PUSH_BEFORE" 2>/dev/null; then
+            RANGE="$PUSH_BEFORE..$PUSH_AFTER"
+          else
+            # Tag pushes, force-pushes and first runs have no usable
+            # "before": fall back to the last 10 commits.
+            RANGE="HEAD~10..HEAD"
+          fi
+          VERSION=$(sed -n 's/.*Version = "\(v[^"]*\)".*/\1/p' internal/version/version.go | head -1)
+          {
+            echo "## ${VERSION:-dev} ($(TZ=Asia/Shanghai date +%Y-%m-%d))"
+            echo
+            echo "构建提交：${PUSH_AFTER:0:7}"
+            echo
+            git log "$RANGE" --pretty=format:'- %s (%h)' | head -50
+            echo
+            echo
+            echo "滚动发布：每次推送 dev 分支自动更新，二进制为最新构建。"
+          } > release-notes.md
+          cat release-notes.md
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'dev' }}
           make_latest: ${{ startsWith(github.ref, 'refs/tags/') }}
+          body_path: release-notes.md
           files: |
             dist/xboard-node-linux-amd64
             dist/xboard-node-linux-amd64.sha256
