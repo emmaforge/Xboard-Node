@@ -1,9 +1,17 @@
 package singbox
 
 import (
+	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
+
+	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/include"
+	singJSON "github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing-box/option"
 
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/kernel"
@@ -947,4 +955,128 @@ func TestCompilePanelRouteRule_GeoIPAndGeoSite(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestBuildConfigBlockAds covers the built-in ad-blocking rule (v1.0.5):
+// with the .srs file present the config gains a rule_set reference and a
+// local rule_set under route; without the file the rule is skipped entirely
+// so a failed download can never take the node down (2026-11-27 incident).
+func TestBuildConfigBlockAds(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+	}
+	routeMap := func(cfg M) M {
+		route, ok := cfg["route"].(M)
+		if !ok {
+			t.Fatal("missing route section")
+		}
+		return route
+	}
+	routeRules := func(cfg M) []M {
+		rules, ok := routeMap(cfg)["rules"].([]M)
+		if !ok {
+			t.Fatal("missing route rules")
+		}
+		return rules
+	}
+	hasAdsRule := func(rules []M) bool {
+		for _, r := range rules {
+			if v, ok := r["rule_set"]; ok && v == "geosite-category-ads-all" {
+				if v, ok := r["outbound"]; ok && v == "block" {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	// File present: rule + local rule_set under route, placed after the
+	// two private-IP blocks.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "geosite-category-ads-all.srs"), []byte("fake-srs"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kcfg := config.KernelConfig{LogLevel: "info", BlockAds: true, GeoDataDir: dir}
+	cfg := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	rules := routeRules(cfg)
+	if len(rules) != 3 {
+		t.Fatalf("rules: got %d, want 3 (2 private blocks + ads)", len(rules))
+	}
+	if !hasAdsRule(rules) {
+		t.Fatalf("ads rule missing: %+v", rules)
+	}
+	route := routeMap(cfg)
+	rs, ok := route["rule_set"].([]M)
+	if !ok || len(rs) != 1 {
+		t.Fatalf("route.rule_set: got %#v, want 1 entry", route["rule_set"])
+	}
+	assertMapValue(t, rs[0], "tag", "geosite-category-ads-all")
+	assertMapValue(t, rs[0], "type", "local")
+	assertMapValue(t, rs[0], "format", "binary")
+	assertMapValue(t, rs[0], "path", filepath.Join(dir, "geosite-category-ads-all.srs"))
+	if _, ok := cfg["rule_set"]; ok {
+		t.Fatal("top-level rule_set emitted (must live under route)")
+	}
+
+	// File missing: no rule, no rule_set, no error.
+	emptyDir := t.TempDir()
+	kcfg = config.KernelConfig{LogLevel: "info", BlockAds: true, GeoDataDir: emptyDir}
+	cfg = buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	rules = routeRules(cfg)
+	if len(rules) != 2 {
+		t.Fatalf("rules without data file: got %d, want 2 (private blocks only)", len(rules))
+	}
+	if hasAdsRule(rules) {
+		t.Fatal("ads rule emitted without its data file")
+	}
+	if _, ok := cfg["rule_set"]; ok {
+		t.Fatal("top-level rule_set emitted (must live under route)")
+	}
+	if _, ok := routeMap(cfg)["rule_set"]; ok {
+		t.Fatal("route.rule_set emitted without its data file")
+	}
+
+	// Flag off: nothing, even with the file present.
+	kcfg = config.KernelConfig{LogLevel: "info", GeoDataDir: dir}
+	cfg = buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	if hasAdsRule(routeRules(cfg)) {
+		t.Fatal("ads rule emitted with BlockAds off")
+	}
+	if _, ok := cfg["route"].(M)["rule_set"]; ok {
+		t.Fatal("route.rule_set emitted with BlockAds off")
+	}
+}
+
+// TestBuildConfigBlockAdsRuleSetParses proves the BlockAds config is
+// accepted end-to-end by the pinned sing-box: same option parse Start()
+// makes, then box.New, which loads the local .srs rule-set file into the
+// router. The fixture is the real upstream .srs (testdata/), so a
+// malformed rule_set declaration or a broken file format fails here —
+// not on a live node.
+func TestBuildConfigBlockAdsRuleSetParses(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+	}
+	kcfg := config.KernelConfig{LogLevel: "info", BlockAds: true, GeoDataDir: "testdata"}
+	cfg := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx = include.Context(ctx)
+	opts, err := singJSON.UnmarshalExtendedContext[option.Options](ctx, data)
+	if err != nil {
+		t.Fatalf("parse sing-box options: %v", err)
+	}
+	instance, err := box.New(box.Options{Context: ctx, Options: opts})
+	if err != nil {
+		t.Fatalf("box.New with ads rule-set: %v", err)
+	}
+	_ = instance.Close()
 }

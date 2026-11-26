@@ -21,6 +21,46 @@ const (
 	xrayGeoSiteURL    = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
 )
 
+// AdsRuleSetFile is the sing-box .srs rule-set backing the built-in
+// ad-blocking rule (v1.0.5). sing-box 1.12 removed the legacy geosite.db,
+// so geoip:/geosite: rule fields are dead on sing-box — rule_sets are the
+// only supported path. The per-category .srs files live on the rule-set
+// branch of SagerNet/sing-geosite (the release assets only carry .db).
+const AdsRuleSetFile = "geosite-category-ads-all.srs"
+
+// AdsRuleSetURL is a var (not const) so tests can point it at a local
+// httptest server instead of the network.
+var AdsRuleSetURL = "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs"
+
+// AdsRuleSetPath returns the local path of the ads rule-set file.
+func AdsRuleSetPath(dir string) string {
+	return filepath.Join(dir, AdsRuleSetFile)
+}
+
+// AdsRuleSetReady reports whether the ads rule-set file is present and
+// non-empty. Callers use it as a guard: a missing file must skip the ads
+// rule, never fail the whole kernel config (2026-11-27 incident: a
+// geosite rule without its data file took nbnet-2006 down).
+func AdsRuleSetReady(dir string) bool {
+	return FileReady(dir, AdsRuleSetFile)
+}
+
+// FileReady reports whether name exists under dir and is non-empty.
+func FileReady(dir, name string) bool {
+	fi, err := os.Stat(filepath.Join(dir, name))
+	return err == nil && fi.Size() > 0
+}
+
+// EnsureAdsRuleSet downloads the ads rule-set file when it is missing or
+// empty. A failed download returns an error; callers must warn and carry
+// on without the ads rule instead of failing the node.
+func EnsureAdsRuleSet(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create geo_data_dir %q: %w", dir, err)
+	}
+	return ensureFile(dir, AdsRuleSetFile, AdsRuleSetURL)
+}
+
 var httpClient = &http.Client{Timeout: 10 * time.Minute}
 
 // maxGeoDownloadBytes caps a geo database download. Real geo files are

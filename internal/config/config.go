@@ -142,6 +142,14 @@ type KernelConfig struct {
 	// customization of dns, outbounds, endpoints, route, experimental, etc.
 	// Compatible with V2bX OriginalPath format.
 	CustomConfig string `yaml:"custom_config"`
+
+	// BlockAds enables the built-in ad-blocking rule (v1.0.5): the node
+	// blocks the Loyalsoldier category-ads-all domain set for every user.
+	// Dual-kernel by design — sing-box matches it through a local .srs
+	// rule_set, xray through its native geosite.dat. The rule is only
+	// emitted when its data file is actually present, so a failed
+	// download can never take the node down (see geodata.EnsureAdsRuleSet).
+	BlockAds bool `yaml:"block_ads"`
 }
 
 type CertConfig struct {

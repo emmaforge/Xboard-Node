@@ -79,3 +79,52 @@ func TestAtomicDownloadWithoutSidecarStillInstalls(t *testing.T) {
 		t.Fatalf("atomicDownload without sidecar: %v", err)
 	}
 }
+
+func TestEnsureAdsRuleSet(t *testing.T) {
+	data := []byte("fake-srs-rule-set")
+	mux := http.NewServeMux()
+	// No .sha256 sidecar on purpose: the SagerNet rule-set branch
+	// publishes none, so the download must still install the file.
+	mux.HandleFunc("/geosite-category-ads-all.srs", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(data) })
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	oldURL := AdsRuleSetURL
+	AdsRuleSetURL = srv.URL + "/geosite-category-ads-all.srs"
+	defer func() { AdsRuleSetURL = oldURL }()
+
+	dir := t.TempDir()
+	if AdsRuleSetReady(dir) {
+		t.Fatal("AdsRuleSetReady on empty dir")
+	}
+	if err := EnsureAdsRuleSet(dir); err != nil {
+		t.Fatalf("EnsureAdsRuleSet: %v", err)
+	}
+	got, err := os.ReadFile(AdsRuleSetPath(dir))
+	if err != nil {
+		t.Fatalf("read rule-set: %v", err)
+	}
+	if string(got) != string(data) {
+		t.Fatalf("rule-set content = %q, want %q", got, data)
+	}
+	if !AdsRuleSetReady(dir) {
+		t.Fatal("AdsRuleSetReady after download")
+	}
+	// Second call keeps the existing file (no re-download).
+	if err := EnsureAdsRuleSet(dir); err != nil {
+		t.Fatalf("second EnsureAdsRuleSet: %v", err)
+	}
+}
+
+func TestFileReadyRejectsEmptyFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "geosite.dat"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if FileReady(dir, "geosite.dat") {
+		t.Fatal("FileReady on empty file")
+	}
+	if FileReady(dir, "missing.dat") {
+		t.Fatal("FileReady on missing file")
+	}
+}

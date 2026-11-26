@@ -300,10 +300,10 @@ func TestMenuPromptRange(t *testing.T) {
 	if err := runMenuLoop(in, &out); err != nil {
 		t.Fatalf("runMenuLoop: %v", err)
 	}
-	if !strings.Contains(out.String(), "请输入选项编号 [0-15]：") {
-		t.Errorf("prompt range not updated to [0-15]:\n%s", out.String())
+	if !strings.Contains(out.String(), "请输入选项编号 [0-16]：") {
+		t.Errorf("prompt range not updated to [0-16]:\n%s", out.String())
 	}
-	for _, want := range []string{"13. 开启开机自启", "14. 关闭开机自启", "15. 删除实例"} {
+	for _, want := range []string{"13. 开启开机自启", "14. 关闭开机自启", "15. 删除实例", "16. 去广告开关"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("menu output missing %q:\n%s", want, out.String())
 		}
@@ -381,5 +381,116 @@ func TestMenuLogItemHonestCtrlCText(t *testing.T) {
 	}
 	if !strings.Contains(text, "按 Ctrl+C 退出") {
 		t.Fatalf("log menu item should state Ctrl+C exits:\n%s", text)
+	}
+}
+
+// TestSetBlockAdsAt covers the built-in ad-blocking toggle (v1.0.5): the
+// flag flips per instance, persists through the fileKernelConfig rewrite
+// path, is a no-op (no rewrite, no restart) when unchanged, and fails on
+// an unknown instance.
+func TestSetBlockAdsAt(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yml")
+	cfg := `instances:
+  - panel:
+      url: https://panel.example.com
+      node_id: 7
+    kernel:
+      type: singbox
+      config_dir: /tmp/x
+    log:
+      level: info
+`
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restarts := 0
+	restart := func() error { restarts++; return nil }
+
+	// Turn on: changed, 1 restart, flag persisted in the written YAML.
+	changed, err := setBlockAdsAt(path, "", true, restart)
+	if err != nil || !changed {
+		t.Fatalf("set on: changed=%v err=%v", changed, err)
+	}
+	if restarts != 1 {
+		t.Fatalf("expected 1 restart, got %d", restarts)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "block_ads: true") {
+		t.Fatalf("block_ads missing from written config:\n%s", raw)
+	}
+	root, err := loadWritableRootConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(root.Instances) != 1 || !root.Instances[0].Kernel.BlockAds {
+		t.Fatalf("flag after reload = %v", root.Instances)
+	}
+
+	// Same value: no-op (no rewrite, no restart).
+	changed, err = setBlockAdsAt(path, "", true, restart)
+	if err != nil || changed {
+		t.Fatalf("same-value set: changed=%v err=%v", changed, err)
+	}
+	if restarts != 1 {
+		t.Fatalf("no-op set must not restart, restarts=%d", restarts)
+	}
+
+	// Turn off: changed, restart, flag gone from YAML (omitempty).
+	changed, err = setBlockAdsAt(path, "", false, restart)
+	if err != nil || !changed {
+		t.Fatalf("set off: changed=%v err=%v", changed, err)
+	}
+	if restarts != 2 {
+		t.Fatalf("expected 2 restarts, got %d", restarts)
+	}
+	raw, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "block_ads: true") {
+		t.Fatalf("block_ads still in written config:\n%s", raw)
+	}
+
+	// Unknown instance fails.
+	if _, err := setBlockAdsAt(path, "no-such-instance", true, restart); err == nil {
+		t.Fatal("unknown instance should fail")
+	}
+}
+
+// TestSetBlockAdsAtLegacySingleConfig covers the old single-config layout
+// (no instances list): the flag lives on the top-level kernel block.
+func TestSetBlockAdsAtLegacySingleConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yml")
+	cfg := `panel:
+  url: https://panel.example.com
+  node_id: 7
+kernel:
+  type: singbox
+  config_dir: /tmp/x
+`
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restarts := 0
+	restart := func() error { restarts++; return nil }
+
+	changed, err := setBlockAdsAt(path, "", true, restart)
+	if err != nil || !changed {
+		t.Fatalf("set on: changed=%v err=%v", changed, err)
+	}
+	if restarts != 1 {
+		t.Fatalf("expected 1 restart, got %d", restarts)
+	}
+	root, err := loadWritableRootConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !root.Config.Kernel.BlockAds {
+		t.Fatalf("flag after reload = %v", root.Config.Kernel)
 	}
 }

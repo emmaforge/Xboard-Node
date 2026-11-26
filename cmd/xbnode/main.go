@@ -104,6 +104,9 @@ type fileKernelConfig struct {
 	CustomConfig string           `yaml:"custom_config,omitempty"`
 	CustomRoute  []map[string]any `yaml:"custom_route,omitempty"`
 	CustomOut    []map[string]any `yaml:"custom_outbound,omitempty"`
+	// BlockAds must be listed here or writeRootConfig drops it on every
+	// rewrite (the same class of bug as the custom_config loss).
+	BlockAds bool `yaml:"block_ads,omitempty"`
 }
 
 type fileLogConfig struct {
@@ -164,6 +167,8 @@ func run(args []string) error {
 		return runMenu()
 	case "kernel":
 		return runKernel(args[1:])
+	case "block-ads":
+		return runBlockAds(args[1:])
 	case "status":
 		return runStatus()
 	case "list":
@@ -211,6 +216,8 @@ func printUsage() {
   xbnode menu                   打开中文交互菜单
   xbnode kernel                 列出各实例的内核
   xbnode kernel <id> <singbox|xray>  切换指定实例的内核
+  xbnode block-ads              列出各实例的去广告开关状态
+  xbnode block-ads <id> <on|off>  开启/关闭指定实例的去广告
   xbnode help                   显示本帮助
   xbnode status                 查看运行状态
   xbnode list [--output text|json]  列出全部实例
@@ -1056,7 +1063,7 @@ func wsNonEmpty(w config.WSConfig) bool {
 // kernelNonEmpty reports whether any top-level kernel field is set.
 func kernelNonEmpty(k config.KernelConfig) bool {
 	return k.Type != "" || k.ConfigDir != "" || k.LogLevel != "" ||
-		k.GeoDataDir != "" || k.CustomConfig != "" ||
+		k.GeoDataDir != "" || k.CustomConfig != "" || k.BlockAds ||
 		len(k.CustomRoute) > 0 || len(k.CustomOutbound) > 0
 }
 
@@ -1084,6 +1091,7 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 			CustomConfig: p.Kernel.CustomConfig,
 			CustomRoute:  p.Kernel.CustomRoute,
 			CustomOut:    p.Kernel.CustomOutbound,
+			BlockAds:     p.Kernel.BlockAds,
 		}
 	}
 	if p.Node.PushInterval != 0 || p.Node.PullInterval != 0 || p.Node.TrackInterval != 0 || p.Node.DeviceReportInterval != 0 {
@@ -1124,6 +1132,7 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 				CustomConfig: inst.Kernel.CustomConfig,
 				CustomRoute:  inst.Kernel.CustomRoute,
 				CustomOut:    inst.Kernel.CustomOutbound,
+				BlockAds:     inst.Kernel.BlockAds,
 			},
 			Log: fileLogConfig{
 				Level:  inst.Log.Level,

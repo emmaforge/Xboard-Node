@@ -59,7 +59,7 @@ func runMenu() error {
 func printMenuNonInteractiveHint() {
 	fmt.Println("xbnode 交互菜单需要终端。")
 	fmt.Println("请在终端里直接运行 xbnode（不带参数）打开中文交互菜单，")
-	fmt.Println("或使用子命令，例如：xbnode status、xbnode list、xbnode service restart、xbnode bind-node、xbnode upgrade。")
+	fmt.Println("或使用子命令，例如：xbnode status、xbnode list、xbnode service restart、xbnode bind-node、xbnode upgrade、xbnode block-ads。")
 	fmt.Println("运行 xbnode help 查看全部子命令。")
 }
 
@@ -93,6 +93,7 @@ func printMenu(out io.Writer) {
 		{13, "开启开机自启", "设置 xboard-node 开机自启"},
 		{14, "关闭开机自启", "取消 xboard-node 开机自启"},
 		{15, "删除实例", "删除一个已绑定的节点/机器实例"},
+		{16, "去广告开关", "查看当前状态并一键开启/关闭广告拦截（双内核生效，需重启）"},
 		{0, "退出菜单", ""},
 	}
 	for _, it := range menuItems {
@@ -107,7 +108,7 @@ func printMenu(out io.Writer) {
 	color := menuOutputIsTerminal(out)
 	fmt.Fprintf(out, "xboard-node 状态：%s\n", colorizeStatusValue(status, color))
 	fmt.Fprintf(out, "是否开机自启：%s\n", colorizeAutostartValue(autostart, color))
-	fmt.Fprint(out, "请输入选项编号 [0-15]：")
+	fmt.Fprint(out, "请输入选项编号 [0-16]：")
 }
 
 // displayWidth 返回字符串在终端里占的列数：中文及全角字符算 2 列，
@@ -360,8 +361,12 @@ func runMenuLoop(in *bufio.Reader, out io.Writer) error {
 			if err := menuRemoveInstance(in, out); err != nil {
 				fmt.Fprintf(out, "操作失败：%v\n", err)
 			}
+		case "16":
+			if err := menuToggleBlockAds(in, out); err != nil {
+				fmt.Fprintf(out, "操作失败：%v\n", err)
+			}
 		default:
-			fmt.Fprintln(out, "无效的选择，请输入 0-15 的编号。")
+			fmt.Fprintln(out, "无效的选择，请输入 0-16 的编号。")
 			continue
 		}
 		if err := pauseForMenu(in, out); err != nil {
@@ -658,6 +663,191 @@ func menuSwitchKernel(in *bufio.Reader, out io.Writer) error {
 		return nil
 	}
 	fmt.Fprintf(out, "实例 %s 已切换为 %s 内核，服务已重启。\n", instanceID, kernel)
+	return nil
+}
+
+// menuToggleBlockAds：一键开启/关闭去广告，复用 setBlockAdsAt（即
+// xbnode block-ads）。状态存在实例本地配置的 kernel.block_ads 里，
+// 面板下发不会覆盖；切换后重启服务立即生效。
+func menuToggleBlockAds(in *bufio.Reader, out io.Writer) error {
+	root, err := loadWritableRootConfig(defaultConfigPath)
+	if err != nil {
+		return fmt.Errorf("读取配置文件失败（尚未绑定实例请先用菜单 1/2 绑定）：%w", err)
+	}
+	instances := normalizeRootInstances(root)
+	if len(instances) == 0 {
+		return errors.New("尚未配置任何实例，请先用菜单 1/2 绑定节点或机器")
+	}
+	fmt.Fprintln(out, "当前实例：")
+	for _, inst := range instances {
+		id, _ := inst.AutoInstanceID()
+		if id == "" {
+			id = inst.InstanceID
+		}
+		state := "关闭"
+		if inst.Kernel.BlockAds {
+			state = "开启"
+		}
+		fmt.Fprintf(out, "  实例：%s  模式：%s  面板：%s  去广告：%s\n",
+			id, instanceMode(inst), inst.Panel.URL, state)
+	}
+	var instanceID string
+	var current bool
+	if len(instances) == 1 {
+		id, _ := instances[0].AutoInstanceID()
+		if id == "" {
+			id = instances[0].InstanceID
+		}
+		instanceID, err = promptString(in, out, "请输入实例 ID", false, id, nil)
+		current = instances[0].Kernel.BlockAds
+	} else {
+		instanceID, err = promptString(in, out, "请输入要切换的实例 ID", true, "", nil)
+		if err != nil {
+			return err
+		}
+		for _, inst := range instances {
+			autoID, _ := inst.AutoInstanceID()
+			if inst.InstanceID == instanceID || autoID == instanceID {
+				current = inst.Kernel.BlockAds
+				break
+			}
+		}
+	}
+	if err != nil {
+		return err
+	}
+	action := "开启"
+	if current {
+		action = "关闭"
+	}
+	ok, err := confirm(in, out, fmt.Sprintf("确认把实例 %s 的去广告%s吗？切换后服务会自动重启", instanceID, action))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		fmt.Fprintln(out, "已取消。")
+		return nil
+	}
+	changed, err := setBlockAdsAt(defaultConfigPath, instanceID, !current, menuRestartService)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		fmt.Fprintf(out, "实例 %s 的去广告已经是%s，无需切换。\n", instanceID, action)
+		return nil
+	}
+	fmt.Fprintf(out, "实例 %s 的去广告已%s，服务已重启。\n", instanceID, action)
+	return nil
+}
+
+// setBlockAdsAt 改写 path 指定的配置文件里某个实例的去广告开关，
+// 然后调用 restart 重启服务。返回 changed 表示是否真的改了值。
+// path 与 restart 可注入，便于测试（生产路径为 defaultConfigPath，
+// 重启为 systemctl restart xboard-node.service）。
+func setBlockAdsAt(path, instanceID string, enabled bool, restart func() error) (bool, error) {
+	root, err := loadWritableRootConfig(path)
+	if err != nil {
+		return false, fmt.Errorf("read config file: %w", err)
+	}
+	if len(root.Instances) > 0 {
+		matched := -1
+		if instanceID == "" && len(root.Instances) == 1 {
+			matched = 0
+		} else {
+			for i, inst := range root.Instances {
+				autoID, _ := inst.AutoInstanceID()
+				if inst.InstanceID == instanceID || autoID == instanceID {
+					matched = i
+					break
+				}
+			}
+		}
+		if matched < 0 {
+			return false, fmt.Errorf("instance not found: %s", instanceID)
+		}
+		if root.Instances[matched].Kernel.BlockAds == enabled {
+			return false, nil
+		}
+		root.Instances[matched].Kernel.BlockAds = enabled
+	} else if root.Config.Panel.URL != "" {
+		// 旧版单配置模式：开关在顶层配置里。
+		if root.Config.Kernel.BlockAds == enabled {
+			return false, nil
+		}
+		root.Config.Kernel.BlockAds = enabled
+	} else {
+		return false, errors.New("no instances configured")
+	}
+	if err := writeRootConfig(path, root); err != nil {
+		return false, err
+	}
+	if restart != nil {
+		if err := restart(); err != nil {
+			return true, fmt.Errorf("config updated but service restart failed: %w", err)
+		}
+	}
+	return true, nil
+}
+
+// runBlockAds 是 `xbnode block-ads` 子命令：无参数列出各实例的去广告
+// 开关状态，带参数设置指定实例的开关。
+//
+//	xbnode block-ads
+//	xbnode block-ads on|off
+//	xbnode block-ads <instance-id> on|off
+func runBlockAds(args []string) error {
+	if len(args) == 0 {
+		root, err := loadWritableRootConfig(defaultConfigPath)
+		if err != nil {
+			return err
+		}
+		instances := normalizeRootInstances(root)
+		if len(instances) == 0 {
+			return errors.New("no instances configured")
+		}
+		for _, inst := range instances {
+			id, _ := inst.AutoInstanceID()
+			if id == "" {
+				id = inst.InstanceID
+			}
+			state := "off"
+			if inst.Kernel.BlockAds {
+				state = "on"
+			}
+			fmt.Printf("%s\t%s\t%s\n", id, instanceMode(inst), state)
+		}
+		return nil
+	}
+	var instanceID, raw string
+	switch len(args) {
+	case 1:
+		raw = args[0]
+	case 2:
+		instanceID, raw = args[0], args[1]
+	default:
+		return errors.New("usage: xbnode block-ads [<instance-id>] <on|off>")
+	}
+	var enabled bool
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "on", "enable", "true", "1", "开启":
+		enabled = true
+	case "off", "disable", "false", "0", "关闭":
+		enabled = false
+	default:
+		return fmt.Errorf("invalid block-ads value %q, want on or off", raw)
+	}
+	if err := ensureRoot("block-ads"); err != nil {
+		return err
+	}
+	changed, err := setBlockAdsAt(defaultConfigPath, instanceID, enabled, menuRestartService)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		fmt.Printf("instance %s block-ads already %s\n", instanceID, raw)
+		return nil
+	}
+	fmt.Printf("instance %s block-ads %s, service restarted\n", instanceID, raw)
 	return nil
 }
 

@@ -1,10 +1,17 @@
 package xray
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/infra/conf/serial"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/kernel"
@@ -622,4 +629,141 @@ func TestExtractECHServerKeys(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestBuildConfigBlockAds covers the built-in ad-blocking rule (v1.0.5) on
+// the xray kernel: with geosite.dat present the routing gains a
+// geosite:category-ads-all block rule right after the private-IP block;
+// without the data file the rule is skipped so a failed download can
+// never take the node down (2026-11-27 incident).
+func TestBuildConfigBlockAds(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+	}
+	routingRules := func(cfg M) []M {
+		routing, ok := cfg["routing"].(M)
+		if !ok {
+			t.Fatal("missing routing section")
+		}
+		rules, ok := routing["rules"].([]M)
+		if !ok {
+			t.Fatal("missing routing rules")
+		}
+		return rules
+	}
+	hasAdsRule := func(rules []M) bool {
+		for _, r := range rules {
+			if domains, ok := r["domain"].([]string); ok {
+				for _, d := range domains {
+					if d == "geosite:category-ads-all" {
+						if v, ok := r["outboundTag"]; ok && v == "block" {
+							return true
+						}
+					}
+				}
+			}
+		}
+		return false
+	}
+
+	// File present: ads rule at index 1, right after the private block.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "geosite.dat"), []byte("fake-dat"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kcfg := testKernelCfg
+	kcfg.BlockAds = true
+	kcfg.GeoDataDir = dir
+	cfg, err := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	if err != nil {
+		t.Fatalf("buildConfig: %v", err)
+	}
+	rules := routingRules(cfg)
+	if len(rules) != 2 {
+		t.Fatalf("rules: got %d, want 2 (private block + ads)", len(rules))
+	}
+	if !hasAdsRule(rules) {
+		t.Fatalf("ads rule missing: %+v", rules)
+	}
+
+	// File missing: no ads rule, only the private block.
+	emptyDir := t.TempDir()
+	kcfg.GeoDataDir = emptyDir
+	cfg, err = buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	if err != nil {
+		t.Fatalf("buildConfig: %v", err)
+	}
+	rules = routingRules(cfg)
+	if len(rules) != 1 {
+		t.Fatalf("rules without data file: got %d, want 1 (private block only)", len(rules))
+	}
+	if hasAdsRule(rules) {
+		t.Fatal("ads rule emitted without its data file")
+	}
+
+	// Flag off: nothing, even with the file present.
+	kcfg.BlockAds = false
+	kcfg.GeoDataDir = dir
+	cfg, err = buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	if err != nil {
+		t.Fatalf("buildConfig: %v", err)
+	}
+	if hasAdsRule(routingRules(cfg)) {
+		t.Fatal("ads rule emitted with BlockAds off")
+	}
+}
+
+// TestBuildConfigBlockAdsLoadsInXray proves the BlockAds config is accepted
+// by xray's own JSON loader — the same serial.LoadJSONConfig call Start()
+// makes. The geosite:category-ads-all routing rule must survive xray's
+// protobuf JSON mapping, and xray resolves the category while parsing,
+// so the test builds a minimal but REAL geosite.dat (a fake file fails
+// the load) and points xray at it via XRAY_LOCATION_ASSET, mirroring
+// ensureGeoData in production.
+func TestBuildConfigBlockAdsLoadsInXray(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+	}
+	dir := t.TempDir()
+	t.Setenv("XRAY_LOCATION_ASSET", dir)
+	if err := os.WriteFile(filepath.Join(dir, "geosite.dat"), testGeoSiteDat(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kcfg := testKernelCfg
+	kcfg.BlockAds = true
+	kcfg.GeoDataDir = dir
+	cfg, err := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	if err != nil {
+		t.Fatalf("buildConfig: %v", err)
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := serial.LoadJSONConfig(bytes.NewReader(data)); err != nil {
+		t.Fatalf("xray LoadJSONConfig with ads rule: %v", err)
+	}
+}
+
+// testGeoSiteDat builds a minimal valid geosite.dat containing only the
+// CATEGORY-ADS-ALL entry, so tests can load configs referencing it without
+// shipping the 11 MB real file.
+func testGeoSiteDat(t *testing.T) []byte {
+	t.Helper()
+	list := &router.GeoSiteList{Entry: []*router.GeoSite{{
+		CountryCode: "CATEGORY-ADS-ALL",
+		Domain: []*router.Domain{{
+			Type:  router.Domain_Domain,
+			Value: "doubleclick.net",
+		}},
+	}}}
+	data, err := proto.Marshal(list)
+	if err != nil {
+		t.Fatalf("marshal geosite.dat: %v", err)
+	}
+	return data
 }

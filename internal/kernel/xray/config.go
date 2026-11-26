@@ -10,6 +10,7 @@ import (
 
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/kernel"
+	"github.com/cedar2025/xboard-node/internal/kernel/geodata"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
@@ -88,6 +89,24 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	// Merge panel routes and static config routes
 	cfg["routing"] = buildRouting(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute))
 
+	// Built-in ad-blocking (v1.0.5, local flag kernel.block_ads). xray
+	// still reads geosite.dat natively, so the rule references the
+	// category directly — but only when the data file is actually
+	// present, so a failed download can never take the node down
+	// (2026-11-27 incident). Inserted right after the private-IP block.
+	if kcfg.BlockAds && geodata.FileReady(geoDataDir(kcfg), "geosite.dat") {
+		if routing, ok := cfg["routing"].(M); ok {
+			if rules, ok := routing["rules"].([]M); ok && len(rules) > 0 {
+				ads := M{"type": "field", "domain": []string{"geosite:category-ads-all"}, "outboundTag": "block"}
+				out := make([]M, 0, len(rules)+1)
+				out = append(out, rules[0])
+				out = append(out, ads)
+				out = append(out, rules[1:]...)
+				routing["rules"] = out
+			}
+		}
+	}
+
 	mergeCustomXray(cfg, kcfg)
 	return cfg, nil
 }
@@ -114,6 +133,15 @@ func mergeRouteList(a, b []map[string]any) []map[string]any {
 	res = append(res, a...)
 	res = append(res, b...)
 	return res
+}
+
+// geoDataDir returns the directory holding geo data files: GeoDataDir
+// when set, ConfigDir otherwise (the same defaulting Load applies).
+func geoDataDir(kcfg config.KernelConfig) string {
+	if kcfg.GeoDataDir != "" {
+		return kcfg.GeoDataDir
+	}
+	return kcfg.ConfigDir
 }
 
 // mergeCustomXray deep-merges a custom Xray config file into the generated config.

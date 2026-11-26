@@ -22,6 +22,7 @@ import (
 
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/kernel"
+	"github.com/cedar2025/xboard-node/internal/kernel/geodata"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
@@ -110,6 +111,15 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 
 	if err := validateSingboxTransport(nodeConfig); err != nil {
 		return err
+	}
+
+	// Built-in ad-blocking (v1.0.5): fetch the .srs rule-set before the
+	// config is built. A failed download only warns — buildConfig skips
+	// the ads rule when the file is absent, so the node keeps running.
+	if s.cfg.BlockAds {
+		if err := geodata.EnsureAdsRuleSet(geoDataDir(s.cfg)); err != nil {
+			nlog.Core().Warn("ads rule-set unavailable, ad-blocking disabled for this start", "error", err)
+		}
 	}
 
 	// Build and parse the replacement configuration BEFORE touching the
