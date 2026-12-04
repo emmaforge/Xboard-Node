@@ -749,18 +749,308 @@ func TestBuildConfigBlockAdsLoadsInXray(t *testing.T) {
 	}
 }
 
-// testGeoSiteDat builds a minimal valid geosite.dat containing only the
-// CATEGORY-ADS-ALL entry, so tests can load configs referencing it without
-// shipping the 11 MB real file.
+// TestBuildConfigBlockRules covers the v1.0.8 V2bX route-block rules on
+// the xray kernel: every enabled rule is spliced after the private-IP
+// block in the defined order; geosite rules are skipped when the data
+// file is missing (never-brick, 2026-11-27 incident); the port and
+// domain-literal rules need no data file. BlockBTProto additionally
+// enables minimal sniffing on the inbound.
+func TestBuildConfigBlockRules(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+	}
+	allOn := func() config.KernelConfig {
+		kcfg := testKernelCfg
+		kcfg.BlockAds = true
+		kcfg.BlockBTProto = true
+		kcfg.BlockPTTracker = true
+		kcfg.BlockSMTP = true
+		kcfg.BlockAntivirus = true
+		kcfg.BlockCompetitor = true
+		kcfg.BlockAbuse = true
+		return kcfg
+	}
+	routingRules := func(t *testing.T, cfg M) []M {
+		t.Helper()
+		routing, ok := cfg["routing"].(M)
+		if !ok {
+			t.Fatal("missing routing section")
+		}
+		rules, ok := routing["rules"].([]M)
+		if !ok {
+			t.Fatal("missing routing rules")
+		}
+		return rules
+	}
+	inbound := func(t *testing.T, cfg M) M {
+		t.Helper()
+		inbounds, ok := cfg["inbounds"].([]M)
+		if !ok || len(inbounds) == 0 {
+			t.Fatal("missing inbounds")
+		}
+		return inbounds[0]
+	}
+	domainsOf := func(r M) []string {
+		d, _ := r["domain"].([]string)
+		return d
+	}
+	// matcher identifies a rule by its distinguishing matcher value.
+	ruleHas := func(rules []M, key string, val string) bool {
+		for _, r := range rules {
+			switch key {
+			case "domain":
+				for _, d := range domainsOf(r) {
+					if d == val {
+						return true
+					}
+				}
+			case "protocol":
+				if p, ok := r["protocol"].([]string); ok {
+					for _, v := range p {
+						if v == val {
+							return true
+						}
+					}
+				}
+			case "port":
+				if p, ok := r["port"]; ok && p == 25 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	t.Run("all on with geosite.dat", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "geosite.dat"), []byte("fake-dat"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		kcfg := allOn()
+		kcfg.GeoDataDir = dir
+		cfg, err := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+		if err != nil {
+			t.Fatalf("buildConfig: %v", err)
+		}
+		rules := routingRules(t, cfg)
+		// private block + 7 block rules
+		if len(rules) != 8 {
+			t.Fatalf("rules: got %d, want 8 (private block + 7 block rules)", len(rules))
+		}
+		// Private block still first.
+		if rules[0]["outboundTag"] != "block" || rules[0]["ip"] == nil {
+			t.Fatalf("rules[0] must be the private-IP block, got %+v", rules[0])
+		}
+		// Order: ads, bt-proto, pt-tracker, smtp, antivirus, competitor, abuse.
+		want := []struct {
+			key string
+			val string
+		}{
+			{"domain", "geosite:category-ads-all"},
+			{"protocol", "bittorrent"},
+			{"domain", "geosite:category-public-tracker"},
+			{"port", "25"},
+			{"domain", "geosite:category-antivirus"},
+			{"domain", "geosite:category-vpnservices"},
+			{"domain", "domain:xunlei.com"},
+		}
+		for i, w := range want {
+			if !ruleHas(rules[i+1:i+2], w.key, w.val) {
+				t.Errorf("rules[%d]: want %s=%s, got %+v", i+1, w.key, w.val, rules[i+1])
+			}
+			if rules[i+1]["outboundTag"] != "block" {
+				t.Errorf("rules[%d]: outboundTag want block, got %v", i+1, rules[i+1]["outboundTag"])
+			}
+		}
+		// Full matcher shapes.
+		if got := domainsOf(rules[3]); len(got) != 3 || got[0] != "geosite:category-public-tracker" || got[1] != "geosite:category-pt" || got[2] != "geosite:category-ipfs" {
+			t.Errorf("pt-tracker domains: got %v", got)
+		}
+		if got := rules[4]["port"]; got != 25 {
+			t.Errorf("smtp port: got %v (%T), want int 25", got, got)
+		}
+		if got := domainsOf(rules[7]); len(got) != 4 ||
+			got[0] != "domain:xunlei.com" || got[1] != "domain:sandai.net" ||
+			got[2] != `regexp:(.*\.|)(laomoe|jiyou|ssss|lolicp|vv1234|0z|4321q|868123|ksweb|mm126)\.(com|cloud|fun|cn|gs|xyz|cc)` ||
+			got[3] != `regexp:(flows|miaoko)\.(pages)\.(dev)` {
+			t.Errorf("abuse domains: got %v", got)
+		}
+		// BT sniffing: minimal {"enabled": true} on the inbound.
+		sniff, ok := inbound(t, cfg)["sniffing"].(M)
+		if !ok {
+			t.Fatal("sniffing missing on inbound with BlockBTProto on")
+		}
+		if len(sniff) != 1 || sniff["enabled"] != true {
+			t.Errorf("sniffing: got %v, want exactly {enabled: true}", sniff)
+		}
+	})
+
+	t.Run("all off", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "geosite.dat"), []byte("fake-dat"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		kcfg := testKernelCfg
+		kcfg.GeoDataDir = dir
+		cfg, err := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+		if err != nil {
+			t.Fatalf("buildConfig: %v", err)
+		}
+		rules := routingRules(t, cfg)
+		if len(rules) != 1 {
+			t.Fatalf("rules with all toggles off: got %d, want 1 (private block only)", len(rules))
+		}
+		if _, ok := inbound(t, cfg)["sniffing"]; ok {
+			t.Error("sniffing present with BlockBTProto off")
+		}
+	})
+
+	t.Run("all on without geosite.dat", func(t *testing.T) {
+		// Never-brick: geosite rules drop out, but bt-proto, smtp and
+		// abuse (no data file needed) are still emitted.
+		kcfg := allOn()
+		kcfg.GeoDataDir = t.TempDir()
+		cfg, err := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+		if err != nil {
+			t.Fatalf("buildConfig: %v", err)
+		}
+		rules := routingRules(t, cfg)
+		if len(rules) != 4 {
+			t.Fatalf("rules without data file: got %d, want 4 (private + bt + smtp + abuse)", len(rules))
+		}
+		for _, w := range []struct{ key, val string }{
+			{"domain", "geosite:category-ads-all"},
+			{"domain", "geosite:category-public-tracker"},
+			{"domain", "geosite:category-antivirus"},
+			{"domain", "geosite:category-vpnservices"},
+		} {
+			if ruleHas(rules, w.key, w.val) {
+				t.Errorf("geosite rule %s emitted without its data file", w.val)
+			}
+		}
+		if !ruleHas(rules, "protocol", "bittorrent") {
+			t.Error("bt-proto rule missing without data file")
+		}
+		if !ruleHas(rules, "port", "25") {
+			t.Error("smtp rule missing without data file")
+		}
+		if !ruleHas(rules, "domain", "domain:xunlei.com") {
+			t.Error("abuse rule missing without data file")
+		}
+	})
+
+	t.Run("each rule individually", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "geosite.dat"), []byte("fake-dat"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cases := []struct {
+			name  string
+			set   func(*config.KernelConfig)
+			key   string
+			val   string
+			sniff bool
+		}{
+			{"ads", func(c *config.KernelConfig) { c.BlockAds = true }, "domain", "geosite:category-ads-all", false},
+			{"bt-proto", func(c *config.KernelConfig) { c.BlockBTProto = true }, "protocol", "bittorrent", true},
+			{"pt-tracker", func(c *config.KernelConfig) { c.BlockPTTracker = true }, "domain", "geosite:category-pt", false},
+			{"smtp", func(c *config.KernelConfig) { c.BlockSMTP = true }, "port", "25", false},
+			{"antivirus", func(c *config.KernelConfig) { c.BlockAntivirus = true }, "domain", "geosite:category-antivirus", false},
+			{"competitor", func(c *config.KernelConfig) { c.BlockCompetitor = true }, "domain", "geosite:category-vpnservices", false},
+			{"abuse", func(c *config.KernelConfig) { c.BlockAbuse = true }, "domain", "domain:sandai.net", false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				kcfg := testKernelCfg
+				kcfg.GeoDataDir = dir
+				tc.set(&kcfg)
+				cfg, err := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+				if err != nil {
+					t.Fatalf("buildConfig: %v", err)
+				}
+				rules := routingRules(t, cfg)
+				if len(rules) != 2 {
+					t.Fatalf("rules: got %d, want 2 (private block + %s)", len(rules), tc.name)
+				}
+				if !ruleHas(rules, tc.key, tc.val) {
+					t.Fatalf("%s rule missing: %+v", tc.name, rules)
+				}
+				_, hasSniff := inbound(t, cfg)["sniffing"]
+				if hasSniff != tc.sniff {
+					t.Errorf("sniffing present=%v, want %v", hasSniff, tc.sniff)
+				}
+			})
+		}
+	})
+}
+
+// TestBuildConfigBlockRulesLoadsInXray proves the full v1.0.8 block-rule
+// set is accepted by xray's own JSON loader — the same
+// serial.LoadJSONConfig call Start() makes. The fixture is a REAL
+// minimal geosite.dat with every category used (xray resolves geosite
+// categories while parsing, so a fake file fails the load), and the
+// abuse regexp: entries must parse too.
+func TestBuildConfigBlockRulesLoadsInXray(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+	}
+	dir := t.TempDir()
+	t.Setenv("XRAY_LOCATION_ASSET", dir)
+	if err := os.WriteFile(filepath.Join(dir, "geosite.dat"), testGeoSiteDat(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kcfg := testKernelCfg
+	kcfg.BlockAds = true
+	kcfg.BlockBTProto = true
+	kcfg.BlockPTTracker = true
+	kcfg.BlockSMTP = true
+	kcfg.BlockAntivirus = true
+	kcfg.BlockCompetitor = true
+	kcfg.BlockAbuse = true
+	kcfg.GeoDataDir = dir
+	cfg, err := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	if err != nil {
+		t.Fatalf("buildConfig: %v", err)
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := serial.LoadJSONConfig(bytes.NewReader(data)); err != nil {
+		t.Fatalf("xray LoadJSONConfig with all block rules: %v", err)
+	}
+}
+
+// testGeoSiteDat builds a minimal valid geosite.dat containing every
+// category the built-in block rules reference, so tests can load configs
+// referencing them without shipping the 11 MB real file.
 func testGeoSiteDat(t *testing.T) []byte {
 	t.Helper()
-	list := &router.GeoSiteList{Entry: []*router.GeoSite{{
-		CountryCode: "CATEGORY-ADS-ALL",
-		Domain: []*router.Domain{{
-			Type:  router.Domain_Domain,
-			Value: "doubleclick.net",
-		}},
-	}}}
+	entries := []struct {
+		code   string
+		domain string
+	}{
+		{"CATEGORY-ADS-ALL", "doubleclick.net"},
+		{"CATEGORY-PUBLIC-TRACKER", "tracker.example.com"},
+		{"CATEGORY-PT", "pt.example.com"},
+		{"CATEGORY-IPFS", "ipfs.example.com"},
+		{"CATEGORY-ANTIVIRUS", "av.example.com"},
+		{"CATEGORY-VPNSERVICES", "vpn.example.com"},
+	}
+	list := &router.GeoSiteList{}
+	for _, e := range entries {
+		list.Entry = append(list.Entry, &router.GeoSite{
+			CountryCode: e.code,
+			Domain: []*router.Domain{{
+				Type:  router.Domain_Domain,
+				Value: e.domain,
+			}},
+		})
+	}
 	data, err := proto.Marshal(list)
 	if err != nil {
 		t.Fatalf("marshal geosite.dat: %v", err)

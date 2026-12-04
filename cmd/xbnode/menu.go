@@ -97,6 +97,7 @@ func printMenu(out io.Writer) {
 		{15, "删除实例", "删除一个已绑定的节点/机器实例"},
 		{16, "去广告开关", "查看当前状态并一键开启/关闭广告拦截（双内核生效，需重启）"},
 		{17, "更新广告规则", "强制重新下载广告规则数据（仅已开启去广告的实例，规则变了才重启）"},
+		{18, "路由禁止规则", "查看并切换六条路由禁止规则（双内核生效，需重启）"},
 		{0, "退出菜单", ""},
 	}
 	for _, it := range menuItems {
@@ -114,7 +115,10 @@ func printMenu(out io.Writer) {
 	for _, line := range blockAdsStatusLines(defaultConfigPath, color) {
 		fmt.Fprintln(out, line)
 	}
-	fmt.Fprint(out, "请输入选项编号 [0-17]：")
+	for _, line := range blockRulesStatusLines(defaultConfigPath, color) {
+		fmt.Fprintln(out, line)
+	}
+	fmt.Fprint(out, "请输入选项编号 [0-18]：")
 }
 
 // displayWidth 返回字符串在终端里占的列数：中文及全角字符算 2 列，
@@ -250,6 +254,251 @@ func blockAdsStatusLines(path string, color bool) []string {
 		lines = append(lines, fmt.Sprintf("去广告 [%s]：%s", id, state))
 	}
 	return lines
+}
+
+// blockRule 描述一条可开关的路由禁止规则（v1.0.8）：name 是
+// `xbnode block-rules` 用的命令行名字，label 是菜单/底部显示的
+// 中文名，yamlKey 是 kernel 配置里的键，desc 是子菜单里的一句话说明。
+// ads 是 v1.0.5 的去广告开关，也进这张表，好让 block-rules 一次
+// 列出全部七条规则；子菜单（菜单 18 项）只列后面的六条新规则。
+type blockRule struct {
+	name    string
+	label   string
+	yamlKey string
+	desc    string
+	get     func(config.KernelConfig) bool
+	set     func(*config.KernelConfig, bool)
+}
+
+var blockRules = []blockRule{
+	{name: "ads", label: "去广告", yamlKey: "block_ads", desc: "拦截广告域名",
+		get: func(k config.KernelConfig) bool { return k.BlockAds },
+		set: func(k *config.KernelConfig, v bool) { k.BlockAds = v }},
+	{name: "bt-proto", label: "BT协议", yamlKey: "block_bt_proto", desc: "拦截 BT 协议流量（开嗅探）",
+		get: func(k config.KernelConfig) bool { return k.BlockBTProto },
+		set: func(k *config.KernelConfig, v bool) { k.BlockBTProto = v }},
+	{name: "pt-tracker", label: "PT Tracker", yamlKey: "block_pt_tracker", desc: "拦截 PT 站 / Tracker / IPFS 域名",
+		get: func(k config.KernelConfig) bool { return k.BlockPTTracker },
+		set: func(k *config.KernelConfig, v bool) { k.BlockPTTracker = v }},
+	{name: "smtp", label: "SMTP 25端口", yamlKey: "block_smtp", desc: "拦截 25 端口出站（防垃圾邮件）",
+		get: func(k config.KernelConfig) bool { return k.BlockSMTP },
+		set: func(k *config.KernelConfig, v bool) { k.BlockSMTP = v }},
+	{name: "antivirus", label: "杀毒软件更新", yamlKey: "block_antivirus", desc: "拦截杀毒软件更新域名",
+		get: func(k config.KernelConfig) bool { return k.BlockAntivirus },
+		set: func(k *config.KernelConfig, v bool) { k.BlockAntivirus = v }},
+	{name: "competitor", label: "竞品 VPN", yamlKey: "block_competitor", desc: "拦截竞品 VPN / 代理服务域名",
+		get: func(k config.KernelConfig) bool { return k.BlockCompetitor },
+		set: func(k *config.KernelConfig, v bool) { k.BlockCompetitor = v }},
+	{name: "abuse", label: "滥用域名", yamlKey: "block_abuse", desc: "拦截迅雷 / 三方滥用域名",
+		get: func(k config.KernelConfig) bool { return k.BlockAbuse },
+		set: func(k *config.KernelConfig, v bool) { k.BlockAbuse = v }},
+}
+
+// blockRulesNoAds 是菜单 18 项子菜单里的六条新规则（不含去广告）。
+var blockRulesNoAds = blockRules[1:]
+
+func blockRuleByName(name string) *blockRule {
+	for i := range blockRules {
+		if blockRules[i].name == name {
+			return &blockRules[i]
+		}
+	}
+	return nil
+}
+
+func blockRuleByYAMLKey(key string) *blockRule {
+	for i := range blockRules {
+		if blockRules[i].yamlKey == key {
+			return &blockRules[i]
+		}
+	}
+	return nil
+}
+
+func blockRuleNames() string {
+	names := make([]string, 0, len(blockRules))
+	for _, r := range blockRules {
+		names = append(names, r.name)
+	}
+	return strings.Join(names, "/")
+}
+
+// blockRulesStatusLines 读出各实例六条路由禁止规则的开关状态，供菜单
+// 底部展示，与 blockAdsStatusLines 同款式：单实例每条规则一行，
+// 多实例每行带实例 ID。配置文件读不到时返回空。
+func blockRulesStatusLines(path string, color bool) []string {
+	root, err := loadWritableRootConfig(path)
+	if err != nil {
+		return nil
+	}
+	instances, err := root.NormalizeInstances()
+	if err != nil || len(instances) == 0 {
+		return nil
+	}
+	lines := make([]string, 0, len(instances)*len(blockRulesNoAds))
+	for _, inst := range instances {
+		var id string
+		if len(instances) > 1 {
+			id, _ = inst.AutoInstanceID()
+			if id == "" {
+				id = inst.InstanceID
+			}
+		}
+		for _, rule := range blockRulesNoAds {
+			state := "关闭"
+			if rule.get(inst.Kernel) {
+				state = "开启"
+			}
+			state = colorizeBlockAdsValue(state, color)
+			if len(instances) == 1 {
+				lines = append(lines, rule.label+"："+state)
+				continue
+			}
+			lines = append(lines, fmt.Sprintf("%s [%s]：%s", rule.label, id, state))
+		}
+	}
+	return lines
+}
+
+// setBlockRuleAt 改写 path 指定的配置文件里某个实例的某条路由禁止规则
+// 开关，然后调用 restart 重启服务。yamlKey 是 kernel 配置里的键
+// （block_ads / block_bt_proto / …）。结构与 setBlockAdsAt 完全一致，
+// 只是规则从表里查：setBlockAdsAt 保持原样不动。
+// 返回 changed 表示是否真的改了值。
+func setBlockRuleAt(path, instanceID, yamlKey string, enabled bool, restart func() error) (bool, error) {
+	rule := blockRuleByYAMLKey(yamlKey)
+	if rule == nil {
+		return false, fmt.Errorf("unknown block rule key: %s", yamlKey)
+	}
+	root, err := loadWritableRootConfig(path)
+	if err != nil {
+		return false, fmt.Errorf("read config file: %w", err)
+	}
+	if len(root.Instances) > 0 {
+		matched := -1
+		if instanceID == "" && len(root.Instances) == 1 {
+			matched = 0
+		} else {
+			for i, inst := range root.Instances {
+				autoID, _ := inst.AutoInstanceID()
+				if inst.InstanceID == instanceID || autoID == instanceID {
+					matched = i
+					break
+				}
+			}
+		}
+		if matched < 0 {
+			return false, fmt.Errorf("instance not found: %s", instanceID)
+		}
+		if rule.get(root.Instances[matched].Kernel) == enabled {
+			return false, nil
+		}
+		rule.set(&root.Instances[matched].Kernel, enabled)
+		// Single-instance configs keep a top-level kernel block that
+		// writeRootConfig rewrites from root.Config on every save.
+		// For a legacy-originated config that block is a copy of the
+		// one instance's kernel, so the same toggle must land there
+		// too — otherwise the next rewrite resurrects the old value
+		// in the file. Block* flags are not inherited, so this never
+		// changes what any other instance does, and here there is no
+		// other instance.
+		if len(root.Instances) == 1 {
+			rule.set(&root.Config.Kernel, enabled)
+		}
+	} else if root.Config.Panel.URL != "" {
+		// 旧版单配置模式：开关在顶层配置里。
+		if rule.get(root.Config.Kernel) == enabled {
+			return false, nil
+		}
+		rule.set(&root.Config.Kernel, enabled)
+	} else {
+		return false, errors.New("no instances configured")
+	}
+	if err := writeRootConfig(path, root); err != nil {
+		return false, err
+	}
+	if restart != nil {
+		if err := restart(); err != nil {
+			return true, fmt.Errorf("config updated but service restart failed: %w", err)
+		}
+	}
+	return true, nil
+}
+
+// printBlockRules 列出各实例全部七条规则的开关状态，供
+// `xbnode block-rules`（无参数）和测试调用。path 与 out 可注入。
+func printBlockRules(path string, out io.Writer) error {
+	root, err := loadWritableRootConfig(path)
+	if err != nil {
+		return err
+	}
+	instances := normalizeRootInstances(root)
+	if len(instances) == 0 {
+		return errors.New("no instances configured")
+	}
+	for _, inst := range instances {
+		id, _ := inst.AutoInstanceID()
+		if id == "" {
+			id = inst.InstanceID
+		}
+		for _, rule := range blockRules {
+			state := "off"
+			if rule.get(inst.Kernel) {
+				state = "on"
+			}
+			fmt.Fprintf(out, "%s\t%s\t%s\t%s\n", id, instanceMode(inst), rule.name, state)
+		}
+	}
+	return nil
+}
+
+// runBlockRules 是 `xbnode block-rules` 子命令：无参数列出各实例全部
+// 七条规则的开关状态，带参数设置指定实例的某条规则。
+//
+//	xbnode block-rules
+//	xbnode block-rules <rule> on|off
+//	xbnode block-rules <instance-id> <rule> on|off
+//
+// 规则名：ads、bt-proto、pt-tracker、smtp、antivirus、competitor、abuse。
+func runBlockRules(args []string) error {
+	if len(args) == 0 {
+		return printBlockRules(defaultConfigPath, os.Stdout)
+	}
+	var instanceID, ruleName, raw string
+	switch len(args) {
+	case 2:
+		ruleName, raw = args[0], args[1]
+	case 3:
+		instanceID, ruleName, raw = args[0], args[1], args[2]
+	default:
+		return errors.New("usage: xbnode block-rules [<instance-id>] <rule> <on|off>")
+	}
+	rule := blockRuleByName(ruleName)
+	if rule == nil {
+		return fmt.Errorf("unknown block rule %q, want one of: %s", ruleName, blockRuleNames())
+	}
+	var enabled bool
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "on", "enable", "true", "1", "开启":
+		enabled = true
+	case "off", "disable", "false", "0", "关闭":
+		enabled = false
+	default:
+		return fmt.Errorf("invalid block-rules value %q, want on or off", raw)
+	}
+	if err := ensureRoot("block-rules"); err != nil {
+		return err
+	}
+	changed, err := setBlockRuleAt(defaultConfigPath, instanceID, rule.yamlKey, enabled, menuRestartService)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		fmt.Printf("instance %s %s already %s\n", instanceID, rule.name, raw)
+		return nil
+	}
+	fmt.Printf("instance %s %s %s, service restarted\n", instanceID, rule.name, raw)
+	return nil
 }
 
 // serviceStatusLine 查询服务的运行状态与开机自启状态，供菜单底部展示。
@@ -419,8 +668,12 @@ func runMenuLoop(in *bufio.Reader, out io.Writer) error {
 			if err := menuUpdateAds(in, out); err != nil {
 				fmt.Fprintf(out, "操作失败：%v\n", err)
 			}
+		case "18":
+			if err := menuBlockRules(in, out); err != nil {
+				fmt.Fprintf(out, "操作失败：%v\n", err)
+			}
 		default:
-			fmt.Fprintln(out, "无效的选择，请输入 0-17 的编号。")
+			fmt.Fprintln(out, "无效的选择，请输入 0-18 的编号。")
 			continue
 		}
 		if err := pauseForMenu(in, out); err != nil {
@@ -823,6 +1076,17 @@ func setBlockAdsAt(path, instanceID string, enabled bool, restart func() error) 
 			return false, nil
 		}
 		root.Instances[matched].Kernel.BlockAds = enabled
+		// Single-instance configs keep a top-level kernel block that
+		// writeRootConfig rewrites from root.Config on every save.
+		// For a legacy-originated config that block is a copy of the
+		// one instance's kernel, so the same toggle must land there
+		// too — otherwise the next rewrite resurrects the old value
+		// in the file (same fix as setBlockRuleAt). Block* flags are
+		// not inherited, so this never changes what any other
+		// instance does, and here there is no other instance.
+		if len(root.Instances) == 1 {
+			root.Config.Kernel.BlockAds = enabled
+		}
 	} else if root.Config.Panel.URL != "" {
 		// 旧版单配置模式：开关在顶层配置里。
 		if root.Config.Kernel.BlockAds == enabled {
@@ -1097,6 +1361,123 @@ func menuUpdateAds(in *bufio.Reader, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "实例 %s 的广告规则已更新，服务已重启。\n", instanceID)
 	return nil
+}
+
+// printBlockRulesSubmenu 画菜单 18 项的子菜单：六条路由禁止规则的
+// 当前开关状态，0 返回主菜单。
+func printBlockRulesSubmenu(out io.Writer, inst config.Config, instanceID string) {
+	fmt.Fprintln(out, "")
+	fmt.Fprintf(out, "---------- 路由禁止规则（实例 %s）----------\n", instanceID)
+	for i, rule := range blockRulesNoAds {
+		state := "关闭"
+		if rule.get(inst.Kernel) {
+			state = "开启"
+		}
+		fmt.Fprintf(out, "  %d. %s：%s（%s）\n", i+1, rule.label, state, rule.desc)
+	}
+	fmt.Fprintln(out, "  0. 返回主菜单")
+	fmt.Fprint(out, "请输入选项编号 [0-6]：")
+}
+
+// menuBlockRules 是菜单第 18 项：六条路由禁止规则的子菜单。先选实例，
+// 再在子菜单里按编号逐条开关（复用 setBlockRuleAt，即 xbnode
+// block-rules），每条切换后确认并重启服务立即生效；0 返回主菜单。
+func menuBlockRules(in *bufio.Reader, out io.Writer) error {
+	root, err := loadWritableRootConfig(defaultConfigPath)
+	if err != nil {
+		return fmt.Errorf("读取配置文件失败（尚未绑定实例请先用菜单 1/2 绑定）：%w", err)
+	}
+	instances := normalizeRootInstances(root)
+	if len(instances) == 0 {
+		return errors.New("尚未配置任何实例，请先用菜单 1/2 绑定节点或机器")
+	}
+	fmt.Fprintln(out, "当前实例：")
+	for _, inst := range instances {
+		id, _ := inst.AutoInstanceID()
+		if id == "" {
+			id = inst.InstanceID
+		}
+		fmt.Fprintf(out, "  实例：%s  模式：%s  面板：%s\n",
+			id, instanceMode(inst), inst.Panel.URL)
+	}
+	var instanceID string
+	if len(instances) == 1 {
+		id, _ := instances[0].AutoInstanceID()
+		if id == "" {
+			id = instances[0].InstanceID
+		}
+		instanceID, err = promptString(in, out, "请输入实例 ID", false, id, nil)
+	} else {
+		instanceID, err = promptString(in, out, "请输入要设置的实例 ID", true, "", nil)
+	}
+	if err != nil {
+		return err
+	}
+	for {
+		// 每轮重读配置，状态始终是最新的。
+		root, err := loadWritableRootConfig(defaultConfigPath)
+		if err != nil {
+			return fmt.Errorf("读取配置文件失败：%w", err)
+		}
+		var inst *config.Config
+		for i := range root.Instances {
+			autoID, _ := root.Instances[i].AutoInstanceID()
+			if root.Instances[i].InstanceID == instanceID || autoID == instanceID {
+				inst = &root.Instances[i]
+				break
+			}
+		}
+		if inst == nil {
+			// 旧版单配置模式：只有一个实例，ID 为空时默认就是它。
+			if len(root.Instances) == 0 && root.Config.Panel.URL != "" {
+				inst = &root.Config
+			} else {
+				return fmt.Errorf("instance not found: %s", instanceID)
+			}
+		}
+		printBlockRulesSubmenu(out, *inst, instanceID)
+		choice, err := readLine(in)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				fmt.Fprintln(out, "已返回主菜单。")
+				return nil
+			}
+			return err
+		}
+		switch choice {
+		case "0", "q", "Q", "返回", "exit":
+			fmt.Fprintln(out, "已返回主菜单。")
+			return nil
+		case "1", "2", "3", "4", "5", "6":
+			n, _ := strconv.Atoi(choice)
+			rule := blockRulesNoAds[n-1]
+			current := rule.get(inst.Kernel)
+			action := "开启"
+			if current {
+				action = "关闭"
+			}
+			ok, err := confirm(in, out, fmt.Sprintf("确认把实例 %s 的%s%s吗？切换后服务会自动重启", instanceID, rule.label, action))
+			if err != nil {
+				return err
+			}
+			if !ok {
+				fmt.Fprintln(out, "已取消。")
+				continue
+			}
+			changed, err := setBlockRuleAt(defaultConfigPath, instanceID, rule.yamlKey, !current, menuRestartService)
+			if err != nil {
+				fmt.Fprintf(out, "操作失败：%v\n", err)
+				continue
+			}
+			if !changed {
+				fmt.Fprintf(out, "实例 %s 的%s已经是%s，无需切换。\n", instanceID, rule.label, action)
+				continue
+			}
+			fmt.Fprintf(out, "实例 %s 的%s已%s，服务已重启。\n", instanceID, rule.label, action)
+		default:
+			fmt.Fprintln(out, "无效的选择，请输入 0-6 的编号。")
+		}
+	}
 }
 
 // menuUninstall：卸载，复用 runUninstall；是否清除配置先问清楚，

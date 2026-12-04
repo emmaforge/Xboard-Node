@@ -106,7 +106,14 @@ type fileKernelConfig struct {
 	CustomOut    []map[string]any `yaml:"custom_outbound,omitempty"`
 	// BlockAds must be listed here or writeRootConfig drops it on every
 	// rewrite (the same class of bug as the custom_config loss).
-	BlockAds bool `yaml:"block_ads,omitempty"`
+	// Same for the six v1.0.8 block-rule flags below.
+	BlockAds        bool `yaml:"block_ads,omitempty"`
+	BlockBTProto    bool `yaml:"block_bt_proto,omitempty"`
+	BlockPTTracker  bool `yaml:"block_pt_tracker,omitempty"`
+	BlockSMTP       bool `yaml:"block_smtp,omitempty"`
+	BlockAntivirus  bool `yaml:"block_antivirus,omitempty"`
+	BlockCompetitor bool `yaml:"block_competitor,omitempty"`
+	BlockAbuse      bool `yaml:"block_abuse,omitempty"`
 }
 
 type fileLogConfig struct {
@@ -169,6 +176,8 @@ func run(args []string) error {
 		return runKernel(args[1:])
 	case "block-ads":
 		return runBlockAds(args[1:])
+	case "block-rules":
+		return runBlockRules(args[1:])
 	case "update-ads":
 		return runUpdateAds(args[1:])
 	case "status":
@@ -220,6 +229,9 @@ func printUsage() {
   xbnode kernel <id> <singbox|xray>  切换指定实例的内核
   xbnode block-ads              列出各实例的去广告开关状态
   xbnode block-ads <id> <on|off>  开启/关闭指定实例的去广告
+  xbnode block-rules            列出各实例全部七条规则的开关状态（ads/bt-proto/pt-tracker/smtp/antivirus/competitor/abuse）
+  xbnode block-rules <rule> <on|off>  开启/关闭单实例的某条规则
+  xbnode block-rules <id> <rule> <on|off>  开启/关闭指定实例的某条规则
   xbnode update-ads             强制更新全部已开启去广告的实例的广告规则数据
   xbnode update-ads <id>        只强制更新指定实例的广告规则数据
   xbnode help                   显示本帮助
@@ -1068,6 +1080,8 @@ func wsNonEmpty(w config.WSConfig) bool {
 func kernelNonEmpty(k config.KernelConfig) bool {
 	return k.Type != "" || k.ConfigDir != "" || k.LogLevel != "" ||
 		k.GeoDataDir != "" || k.CustomConfig != "" || k.BlockAds ||
+		k.BlockBTProto || k.BlockPTTracker || k.BlockSMTP ||
+		k.BlockAntivirus || k.BlockCompetitor || k.BlockAbuse ||
 		len(k.CustomRoute) > 0 || len(k.CustomOutbound) > 0
 }
 
@@ -1088,14 +1102,20 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 		// custom_config (and geo_data_dir / custom_route /
 		// custom_outbound / config_dir) used to be dropped here.
 		out.Kernel = &fileKernelConfig{
-			Type:         p.Kernel.Type,
-			ConfigDir:    p.Kernel.ConfigDir,
-			LogLevel:     p.Kernel.LogLevel,
-			GeoDataDir:   p.Kernel.GeoDataDir,
-			CustomConfig: p.Kernel.CustomConfig,
-			CustomRoute:  p.Kernel.CustomRoute,
-			CustomOut:    p.Kernel.CustomOutbound,
-			BlockAds:     p.Kernel.BlockAds,
+			Type:            p.Kernel.Type,
+			ConfigDir:       p.Kernel.ConfigDir,
+			LogLevel:        p.Kernel.LogLevel,
+			GeoDataDir:      p.Kernel.GeoDataDir,
+			CustomConfig:    p.Kernel.CustomConfig,
+			CustomRoute:     p.Kernel.CustomRoute,
+			CustomOut:       p.Kernel.CustomOutbound,
+			BlockAds:        p.Kernel.BlockAds,
+			BlockBTProto:    p.Kernel.BlockBTProto,
+			BlockPTTracker:  p.Kernel.BlockPTTracker,
+			BlockSMTP:       p.Kernel.BlockSMTP,
+			BlockAntivirus:  p.Kernel.BlockAntivirus,
+			BlockCompetitor: p.Kernel.BlockCompetitor,
+			BlockAbuse:      p.Kernel.BlockAbuse,
 		}
 	}
 	if p.Node.PushInterval != 0 || p.Node.PullInterval != 0 || p.Node.TrackInterval != 0 || p.Node.DeviceReportInterval != 0 {
@@ -1129,14 +1149,20 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 				NodeType: inst.Panel.NodeType,
 			},
 			Kernel: fileKernelConfig{
-				Type:         inst.Kernel.Type,
-				ConfigDir:    inst.Kernel.ConfigDir,
-				LogLevel:     inst.Kernel.LogLevel,
-				GeoDataDir:   inst.Kernel.GeoDataDir,
-				CustomConfig: inst.Kernel.CustomConfig,
-				CustomRoute:  inst.Kernel.CustomRoute,
-				CustomOut:    inst.Kernel.CustomOutbound,
-				BlockAds:     inst.Kernel.BlockAds,
+				Type:            inst.Kernel.Type,
+				ConfigDir:       inst.Kernel.ConfigDir,
+				LogLevel:        inst.Kernel.LogLevel,
+				GeoDataDir:      inst.Kernel.GeoDataDir,
+				CustomConfig:    inst.Kernel.CustomConfig,
+				CustomRoute:     inst.Kernel.CustomRoute,
+				CustomOut:       inst.Kernel.CustomOutbound,
+				BlockAds:        inst.Kernel.BlockAds,
+				BlockBTProto:    inst.Kernel.BlockBTProto,
+				BlockPTTracker:  inst.Kernel.BlockPTTracker,
+				BlockSMTP:       inst.Kernel.BlockSMTP,
+				BlockAntivirus:  inst.Kernel.BlockAntivirus,
+				BlockCompetitor: inst.Kernel.BlockCompetitor,
+				BlockAbuse:      inst.Kernel.BlockAbuse,
 			},
 			Log: fileLogConfig{
 				Level:  inst.Log.Level,

@@ -297,20 +297,25 @@ func TestFooterStatusText(t *testing.T) {
 	}
 }
 
-// 提示范围与菜单项数量挂钩：加了 13/14/15 后提示必须是 [0-15]。
+// 提示范围与菜单项数量挂钩：加了 18 后提示必须是 [0-18]。
 func TestMenuPromptRange(t *testing.T) {
 	in := bufio.NewReader(strings.NewReader("0\n"))
 	var out bytes.Buffer
 	if err := runMenuLoop(in, &out); err != nil {
 		t.Fatalf("runMenuLoop: %v", err)
 	}
-	if !strings.Contains(out.String(), "请输入选项编号 [0-17]：") {
-		t.Errorf("prompt range not updated to [0-17]:\n%s", out.String())
+	if !strings.Contains(out.String(), "请输入选项编号 [0-18]：") {
+		t.Errorf("prompt range not updated to [0-18]:\n%s", out.String())
 	}
-	for _, want := range []string{"13. 开启开机自启", "14. 关闭开机自启", "15. 删除实例", "16. 去广告开关", "17. 更新广告规则"} {
+	for _, want := range []string{"13. 开启开机自启", "14. 关闭开机自启", "15. 删除实例", "16. 去广告开关", "17. 更新广告规则", "18. 路由禁止规则"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("menu output missing %q:\n%s", want, out.String())
 		}
+	}
+	// 无效选择那行的范围也要同步。
+	out2 := runMenuWithInput(t, "99\n0\n")
+	if !strings.Contains(out2, "无效的选择，请输入 0-18 的编号。") {
+		t.Errorf("invalid-choice message not updated to 0-18:\n%s", out2)
 	}
 }
 
@@ -343,8 +348,8 @@ func testDisplayWidth(s string) int {
 func TestPrintMenuAlignment(t *testing.T) {
 	var out bytes.Buffer
 	printMenu(&out)
-	titles := []string{"安装/绑定节点", "绑定机器", "启动服务", "停止服务", "重启服务", "查看服务状态", "查看实例列表", "查看实时日志", "查看版本", "切换内核", "更新到最新版", "卸载", "开启开机自启", "关闭开机自启", "删除实例"}
-	descs := []string{"填写面板地址、节点密钥", "填写面板地址、机器密钥", "启动 xboard-node", "停止 xboard-node", "重启 xboard-node", "服务、健康检查", "列出已绑定的节点", "跟随输出服务日志", "显示 xbnode 版本", "在 sing-box 与 xray 之间切换", "从发布页下载最新版", "停止并删除服务", "设置 xboard-node 开机自启", "取消 xboard-node 开机自启", "删除一个已绑定的节点/机器实例"}
+	titles := []string{"安装/绑定节点", "绑定机器", "启动服务", "停止服务", "重启服务", "查看服务状态", "查看实例列表", "查看实时日志", "查看版本", "切换内核", "更新到最新版", "卸载", "开启开机自启", "关闭开机自启", "删除实例", "去广告开关", "更新广告规则", "路由禁止规则"}
+	descs := []string{"填写面板地址、节点密钥", "填写面板地址、机器密钥", "启动 xboard-node", "停止 xboard-node", "重启 xboard-node", "服务、健康检查", "列出已绑定的节点", "跟随输出服务日志", "显示 xbnode 版本", "在 sing-box 与 xray 之间切换", "从发布页下载最新版", "停止并删除服务", "设置 xboard-node 开机自启", "取消 xboard-node 开机自启", "删除一个已绑定的节点/机器实例", "查看当前状态并一键开启/关闭广告拦截", "强制重新下载广告规则数据", "查看并切换六条路由禁止规则"}
 	var titleCol, descCol = -1, -1
 	for _, line := range strings.Split(out.String(), "\n") {
 		for i, title := range titles {
@@ -496,6 +501,56 @@ kernel:
 	}
 	if !root.Config.Kernel.BlockAds {
 		t.Fatalf("flag after reload = %v", root.Config.Kernel)
+	}
+}
+
+// TestSetBlockAdsAtLegacyDoubleToggle is the regression test for the
+// legacy-config shadow bug: the first toggle writes a hybrid file
+// (top-level kernel block + instances list), so the second toggle
+// takes the multi-instance branch — without syncing the top-level
+// block, writeRootConfig would resurrect the old value there and the
+// file would permanently disagree with itself.
+func TestSetBlockAdsAtLegacyDoubleToggle(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yml")
+	cfg := `panel:
+  url: https://panel.example.com
+  node_id: 7
+kernel:
+  type: singbox
+  config_dir: /tmp/x
+`
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restart := func() error { return nil }
+
+	if changed, err := setBlockAdsAt(path, "", true, restart); err != nil || !changed {
+		t.Fatalf("set on: changed=%v err=%v", changed, err)
+	}
+	if changed, err := setBlockAdsAt(path, "", false, restart); err != nil || !changed {
+		t.Fatalf("set off: changed=%v err=%v", changed, err)
+	}
+	root, err := loadWritableRootConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root.Config.Kernel.BlockAds {
+		t.Fatalf("top-level flag after off = true, want false (stale shadow)")
+	}
+	if len(root.Instances) != 1 || root.Instances[0].Kernel.BlockAds {
+		t.Fatalf("instance flag after off = %v", root.Instances)
+	}
+	if changed, err := setBlockAdsAt(path, "", true, restart); err != nil || !changed {
+		t.Fatalf("set on again: changed=%v err=%v", changed, err)
+	}
+	root, err = loadWritableRootConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !root.Config.Kernel.BlockAds || !root.Instances[0].Kernel.BlockAds {
+		t.Fatalf("flags after on again: top=%v instance=%v",
+			root.Config.Kernel.BlockAds, root.Instances[0].Kernel.BlockAds)
 	}
 }
 
@@ -651,5 +706,314 @@ func TestBlockAdsStatusLines(t *testing.T) {
 		if !strings.HasPrefix(line, "去广告 [") {
 			t.Fatalf("multi-instance line missing id: %q", line)
 		}
+	}
+}
+
+// TestSetBlockRuleAt covers the v1.0.8 route-block toggles: every one of
+// the six new flags flips per instance, persists through the
+// fileKernelConfig rewrite path, is a no-op (no rewrite, no restart)
+// when unchanged, and fails on an unknown instance or unknown rule key.
+// Mirrors TestSetBlockAdsAt.
+func TestSetBlockRuleAt(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yml")
+	cfg := `instances:
+  - panel:
+      url: https://panel.example.com
+      node_id: 7
+    kernel:
+      type: singbox
+      config_dir: /tmp/x
+    log:
+      level: info
+  - panel:
+      url: https://panel.example.com
+      node_id: 8
+    kernel:
+      type: singbox
+      config_dir: /tmp/y
+    log:
+      level: info
+`
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restarts := 0
+	restart := func() error { restarts++; return nil }
+
+	// Second instance's auto ID is used for the multi-instance path.
+	root, err := loadWritableRootConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondID, _ := root.Instances[1].AutoInstanceID()
+	if secondID == "" {
+		secondID = root.Instances[1].InstanceID
+	}
+
+	for _, rule := range blockRulesNoAds {
+		t.Run(rule.name, func(t *testing.T) {
+			// Turn on (second instance): changed, 1 restart, flag
+			// persisted in the written YAML.
+			before := restarts
+			changed, err := setBlockRuleAt(path, secondID, rule.yamlKey, true, restart)
+			if err != nil || !changed {
+				t.Fatalf("set on: changed=%v err=%v", changed, err)
+			}
+			if restarts != before+1 {
+				t.Fatalf("expected 1 restart, got %d (before %d)", restarts, before)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(raw), rule.yamlKey+": true") {
+				t.Fatalf("%s missing from written config:\n%s", rule.yamlKey, raw)
+			}
+			root, err := loadWritableRootConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !rule.get(root.Instances[1].Kernel) {
+				t.Fatalf("flag after reload = %v", root.Instances[1].Kernel)
+			}
+			if rule.get(root.Instances[0].Kernel) {
+				t.Fatalf("toggle leaked into the first instance: %v", root.Instances[0].Kernel)
+			}
+
+			// Same value: no-op (no rewrite, no restart).
+			changed, err = setBlockRuleAt(path, secondID, rule.yamlKey, true, restart)
+			if err != nil || changed {
+				t.Fatalf("same-value set: changed=%v err=%v", changed, err)
+			}
+			if restarts != before+1 {
+				t.Fatalf("no-op set must not restart, restarts=%d", restarts)
+			}
+
+			// Turn off: changed, restart, flag gone from YAML (omitempty).
+			changed, err = setBlockRuleAt(path, secondID, rule.yamlKey, false, restart)
+			if err != nil || !changed {
+				t.Fatalf("set off: changed=%v err=%v", changed, err)
+			}
+			if restarts != before+2 {
+				t.Fatalf("expected 2 restarts, got %d", restarts)
+			}
+			raw, err = os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(raw), rule.yamlKey+": true") {
+				t.Fatalf("%s still in written config:\n%s", rule.yamlKey, raw)
+			}
+		})
+	}
+
+	// Unknown instance and unknown rule key both fail.
+	if _, err := setBlockRuleAt(path, "no-such-instance", "block_smtp", true, restart); err == nil {
+		t.Fatal("unknown instance should fail")
+	}
+	if _, err := setBlockRuleAt(path, secondID, "block_nope", true, restart); err == nil {
+		t.Fatal("unknown rule key should fail")
+	}
+}
+
+// TestSetBlockRuleAtLegacySingleConfig covers the old single-config
+// layout (no instances list): each of the six flags lives on the
+// top-level kernel block.
+func TestSetBlockRuleAtLegacySingleConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yml")
+	cfg := `panel:
+  url: https://panel.example.com
+  node_id: 7
+kernel:
+  type: singbox
+  config_dir: /tmp/x
+`
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restarts := 0
+	restart := func() error { restarts++; return nil }
+
+	for _, rule := range blockRulesNoAds {
+		changed, err := setBlockRuleAt(path, "", rule.yamlKey, true, restart)
+		if err != nil || !changed {
+			t.Fatalf("%s set on: changed=%v err=%v", rule.name, changed, err)
+		}
+		root, err := loadWritableRootConfig(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !rule.get(root.Config.Kernel) {
+			t.Fatalf("%s flag after reload = %v", rule.name, root.Config.Kernel)
+		}
+		changed, err = setBlockRuleAt(path, "", rule.yamlKey, false, restart)
+		if err != nil || !changed {
+			t.Fatalf("%s set off: changed=%v err=%v", rule.name, changed, err)
+		}
+	}
+	if restarts != 2*len(blockRulesNoAds) {
+		t.Fatalf("expected %d restarts, got %d", 2*len(blockRulesNoAds), restarts)
+	}
+}
+
+// TestBlockRulesStatusLines covers the menu footer lines (v1.0.8): one
+// line per rule for a single instance, one line per rule per instance
+// with IDs for several, and nothing at all when the config cannot be read.
+func TestBlockRulesStatusLines(t *testing.T) {
+	if lines := blockRulesStatusLines(filepath.Join(t.TempDir(), "nope.yml"), false); len(lines) != 0 {
+		t.Fatalf("missing config: lines = %v, want none", lines)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yml")
+	cfg := `instances:
+  - panel:
+      url: https://panel.example.com
+      node_id: 7
+    kernel:
+      type: singbox
+      block_bt_proto: true
+      block_smtp: true
+`
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lines := blockRulesStatusLines(path, false)
+	if len(lines) != len(blockRulesNoAds) {
+		t.Fatalf("single instance: lines = %v, want %d", lines, len(blockRulesNoAds))
+	}
+	joined := strings.Join(lines, "\n")
+	for _, want := range []string{"BT协议：开启", "PT Tracker：关闭", "SMTP 25端口：开启", "杀毒软件更新：关闭", "竞品 VPN：关闭", "滥用域名：关闭"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("single instance: missing %q in:\n%s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "去广告") {
+		t.Errorf("block-rules footer must not repeat the ads line:\n%s", joined)
+	}
+
+	cfg2 := `instances:
+  - panel:
+      url: https://panel.example.com
+      node_id: 7
+    kernel:
+      type: singbox
+      block_abuse: true
+  - panel:
+      url: https://panel.example.com
+      node_id: 8
+    kernel:
+      type: singbox
+      block_abuse: false
+`
+	if err := os.WriteFile(path, []byte(cfg2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lines = blockRulesStatusLines(path, false)
+	if len(lines) != 2*len(blockRulesNoAds) {
+		t.Fatalf("two instances: lines = %v, want %d", lines, 2*len(blockRulesNoAds))
+	}
+	joined = strings.Join(lines, "\n")
+	if !strings.Contains(joined, "滥用域名 [") || !strings.Contains(joined, "开启") || !strings.Contains(joined, "关闭") {
+		t.Fatalf("two instances: lines = %v", lines)
+	}
+	for _, line := range lines {
+		if !strings.Contains(line, " [") {
+			t.Fatalf("multi-instance line missing id: %q", line)
+		}
+	}
+}
+
+// TestPrintBlockRules covers the `xbnode block-rules` list output: all
+// seven rules (ads + six) with their on/off state per instance.
+func TestPrintBlockRules(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yml")
+	cfg := `instances:
+  - panel:
+      url: https://panel.example.com
+      node_id: 7
+    kernel:
+      type: singbox
+      block_ads: true
+      block_bt_proto: true
+      block_abuse: true
+`
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := printBlockRules(path, &out); err != nil {
+		t.Fatalf("printBlockRules: %v", err)
+	}
+	text := out.String()
+	lines := strings.Split(strings.TrimSpace(text), "\n")
+	if len(lines) != len(blockRules) {
+		t.Fatalf("want %d lines (one per rule), got %d:\n%s", len(blockRules), len(lines), text)
+	}
+	for _, want := range []string{
+		"\tads\ton", "\tbt-proto\ton", "\tpt-tracker\toff",
+		"\tsmtp\toff", "\tantivirus\toff", "\tcompetitor\toff",
+		"\tabuse\ton",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("list output missing %q:\n%s", want, text)
+		}
+	}
+
+	// No instances at all is an error, not an empty list.
+	if err := os.WriteFile(path, []byte("panel:\n  url: \"\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out2 bytes.Buffer
+	if err := printBlockRules(path, &out2); err == nil {
+		t.Fatal("empty config should fail")
+	}
+}
+
+// TestBlockRulesSubmenu covers the menu-18 submenu rendering: the six
+// rules with their states, 0 to return, and the [0-6] prompt.
+func TestBlockRulesSubmenu(t *testing.T) {
+	inst := config.Config{}
+	inst.Kernel.BlockBTProto = true
+	inst.Kernel.BlockSMTP = true
+	var out bytes.Buffer
+	printBlockRulesSubmenu(&out, inst, "node-7")
+	text := out.String()
+	for _, want := range []string{
+		"路由禁止规则（实例 node-7）",
+		"1. BT协议：开启", "2. PT Tracker：关闭", "3. SMTP 25端口：开启",
+		"4. 杀毒软件更新：关闭", "5. 竞品 VPN：关闭", "6. 滥用域名：关闭",
+		"0. 返回主菜单", "请输入选项编号 [0-6]：",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("submenu missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "去广告") {
+		t.Errorf("submenu must list only the six new rules:\n%s", text)
+	}
+}
+
+// TestBlockRuleLookup: names and yaml keys resolve to the right rule,
+// and unknown values resolve to nothing (runBlockRules/setBlockRuleAt
+// both depend on this).
+func TestBlockRuleLookup(t *testing.T) {
+	if got := blockRuleByName("bt-proto"); got == nil || got.yamlKey != "block_bt_proto" {
+		t.Fatalf("blockRuleByName(bt-proto) = %v", got)
+	}
+	if got := blockRuleByYAMLKey("block_abuse"); got == nil || got.name != "abuse" {
+		t.Fatalf("blockRuleByYAMLKey(block_abuse) = %v", got)
+	}
+	if got := blockRuleByName("ads"); got == nil || got.yamlKey != "block_ads" {
+		t.Fatalf("ads must also resolve (block-rules lists it): %v", got)
+	}
+	if blockRuleByName("nope") != nil || blockRuleByYAMLKey("block_nope") != nil {
+		t.Fatal("unknown rule should resolve to nil")
+	}
+	if len(blockRules) != 7 || len(blockRulesNoAds) != 6 {
+		t.Fatalf("want 7 rules total / 6 in submenu, got %d / %d", len(blockRules), len(blockRulesNoAds))
 	}
 }

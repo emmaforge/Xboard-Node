@@ -906,8 +906,9 @@ func hexEncode(dst, src []byte) {
 
 // ensureGeoData downloads geo databases when routes reference geoip/geosite.
 func (x *Xray) ensureGeoData(nc *model.NodeSpec) {
-	// BlockAds also needs geosite.dat (xray reads the category natively).
-	needIP, needSite := kernel.NeedsGeoIP(nc.Routes), kernel.NeedsGeoSite(nc.Routes) || x.cfg.BlockAds
+	// BlockAds / BlockPTTracker / BlockAntivirus / BlockCompetitor also
+	// need geosite.dat (xray reads the categories natively).
+	needIP, needSite := kernel.NeedsGeoIP(nc.Routes), kernel.NeedsGeoSite(nc.Routes) || x.cfg.BlockAds || x.cfg.BlockPTTracker || x.cfg.BlockAntivirus || x.cfg.BlockCompetitor
 	if !needIP && !needSite {
 		return
 	}
@@ -916,10 +917,10 @@ func (x *Xray) ensureGeoData(nc *model.NodeSpec) {
 		nlog.Core().Warn("geo database unavailable", "error", err)
 	}
 	// Weekly ads refresh (v1.0.6): geosite.dat also backs the built-in
-	// ads rule on xray, so a stale copy is re-downloaded here on every
-	// Start when BlockAds is on. A failed refresh only warns — the old
-	// file stays and the rule keeps working.
-	if x.cfg.BlockAds {
+	// block rules on xray, so a stale copy is re-downloaded here on every
+	// Start when any geosite-backed block rule is on. A failed refresh
+	// only warns — the old file stays and the rules keep working.
+	if x.cfg.BlockAds || x.cfg.BlockPTTracker || x.cfg.BlockAntivirus || x.cfg.BlockCompetitor {
 		if _, err := geodata.RefreshAdsData(dir, "xray", false); err != nil {
 			nlog.Core().Warn("ads data refresh failed, keeping old rules", "error", err)
 		}

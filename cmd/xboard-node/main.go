@@ -176,8 +176,14 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 			startHealth(instances[0].HealthPort)
 		}
 
-		// Weekly ads refresh (v1.0.6): once an hour, re-download the
-		// ads data for BlockAds instances when it is older than 7 days.
+		// Weekly ads refresh (v1.0.6, extended v1.0.8 to the data-backed
+		// block rules): once an hour, re-download the ads data for
+		// instances with BlockAds, BlockPTTracker, BlockAntivirus or
+		// BlockCompetitor on, when it is older than 7 days. The other
+		// two v1.0.8 rules need no data file — BlockSMTP is a port
+		// rule and BlockAbuse is a built-in domain/regex list — and
+		// BlockBTProto is protocol sniffing, so none of them ever
+		// triggers a refresh (or a restart) here.
 		// The kernel is restarted only when a download actually changes
 		// a file, so a no-op upstream never interrupts traffic. A
 		// failed download only warns — the node keeps blocking with
@@ -192,7 +198,8 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 				case <-ticker.C:
 					changed := false
 					for _, inst := range instances {
-						if !inst.Kernel.BlockAds {
+						if !inst.Kernel.BlockAds && !inst.Kernel.BlockPTTracker &&
+							!inst.Kernel.BlockAntivirus && !inst.Kernel.BlockCompetitor {
 							continue
 						}
 						dir := inst.Kernel.GeoDataDir

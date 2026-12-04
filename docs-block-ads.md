@@ -96,3 +96,6 @@ xbnode update-ads <实例ID>    # 只更新指定实例
 只拦广告（`category-ads-all`，含 doubleclick 等广告域名）。跟踪器、
 BT/PT 以后再加。拦截清单由上游分类维护，xbnode 只引用，不自带
 域名列表。
+
+其他六条路由禁止规则（BT 协议、PT Tracker、SMTP、杀毒软件更新、
+竞品 VPN、滥用域名）见 [docs-block-rules.md](docs-block-rules.md)。

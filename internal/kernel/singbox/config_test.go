@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"strings"
 	"testing"
 
 	box "github.com/sagernet/sing-box"
@@ -1129,4 +1131,455 @@ func TestBuildConfigBlockAdsRuleSetParses(t *testing.T) {
 		t.Fatalf("box.New with ads rule-set: %v", err)
 	}
 	_ = instance.Close()
+}
+
+// --- v1.0.8 route-block rules ---
+
+func blockTestNodeSpec() *model.NodeSpec {
+	return testNodeSpec(&panel.NodeConfig{
+		Protocol:   "shadowsocks",
+		ServerPort: 111,
+		Cipher:     "aes-128-gcm",
+	})
+}
+
+func blockRouteRules(t *testing.T, cfg M) []M {
+	t.Helper()
+	route, ok := cfg["route"].(M)
+	if !ok {
+		t.Fatal("missing route section")
+	}
+	rules, ok := route["rules"].([]M)
+	if !ok {
+		t.Fatal("missing route rules")
+	}
+	return rules
+}
+
+func blockRuleSets(t *testing.T, cfg M) []M {
+	t.Helper()
+	route, ok := cfg["route"].(M)
+	if !ok {
+		t.Fatal("missing route section")
+	}
+	rs, ok := route["rule_set"].([]M)
+	if !ok {
+		return nil
+	}
+	return rs
+}
+
+func findBlockRule(rules []M, pred func(M) bool) (M, bool) {
+	for _, r := range rules {
+		if pred(r) {
+			return r, true
+		}
+	}
+	return nil, false
+}
+
+func hasRuleSetRule(rules []M, tag string) bool {
+	_, ok := findBlockRule(rules, func(r M) bool {
+		return r["rule_set"] == tag && r["outbound"] == "block"
+	})
+	return ok
+}
+
+// writeBlockFixture copies a committed real .srs fixture from testdata/
+// into dir under its real file name.
+func writeBlockFixture(t *testing.T, dir, file string) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", file))
+	if err != nil {
+		t.Fatalf("read fixture %s: %v", file, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, file), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+var blockAllFiles = []string{
+	"geosite-category-ads-all.srs", "hagezi-normal.srs", "chn-adrules.srs",
+	"geosite-category-public-tracker.srs", "geosite-category-pt.srs",
+	"geosite-category-ipfs.srs", "geosite-category-antivirus.srs",
+	"geosite-category-vpnservices.srs",
+}
+
+func blockAllKcfg(dir string) config.KernelConfig {
+	return config.KernelConfig{
+		LogLevel: "info", GeoDataDir: dir,
+		BlockAds: true, BlockBTProto: true, BlockPTTracker: true,
+		BlockSMTP: true, BlockAntivirus: true, BlockCompetitor: true,
+		BlockAbuse: true,
+	}
+}
+
+// TestBuildConfigBlockRules covers the v1.0.8 built-in route-block
+// rules at the buildConfig level: each rule present when on (+ data
+// ready for category rules), absent when off, absent when on but its
+// data files are missing (never-brick: the node still builds), and
+// the data-free rules (smtp/abuse/bt-proto) present with no data
+// files at all. It also pins the combined route["rule_set"] (ads +
+// block sets together, single assignment) and the rule order after
+// the private blocks.
+func TestBuildConfigBlockRules(t *testing.T) {
+	// All on + all data files present: 2 private blocks + 3 ads +
+	// 1 bt-proto + 3 pt-tracker + 1 smtp + 1 antivirus +
+	// 1 competitor + 1 abuse = 13 rules, in that order.
+	dir := t.TempDir()
+	adsFixture, err := os.ReadFile(filepath.Join("testdata", "geosite-category-ads-all.srs"))
+	if err != nil {
+		t.Fatalf("read ads fixture: %v", err)
+	}
+	for _, file := range []string{"geosite-category-ads-all.srs", "hagezi-normal.srs", "chn-adrules.srs"} {
+		if err := os.WriteFile(filepath.Join(dir, file), adsFixture, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{
+		"geosite-category-public-tracker.srs", "geosite-category-pt.srs",
+		"geosite-category-ipfs.srs", "geosite-category-antivirus.srs",
+		"geosite-category-vpnservices.srs",
+	} {
+		writeBlockFixture(t, dir, file)
+	}
+	cfg := buildConfig(blockAllKcfg(dir), blockTestNodeSpec(), testUsers, kernel.TLSCert{})
+	rules := blockRouteRules(t, cfg)
+	if len(rules) != 13 {
+		t.Fatalf("rules: got %d, want 13 (2 private + 3 ads + 1 bt + 3 pt + 1 smtp + 1 av + 1 competitor + 1 abuse)", len(rules))
+	}
+	// Order after the private blocks: ads (2-4), bt-proto (5),
+	// pt-tracker (6-8), smtp (9), antivirus (10), competitor (11),
+	// abuse (12).
+	for i, tag := range []string{"geosite-category-ads-all", "hagezi-normal", "chn-adrules"} {
+		if rules[2+i]["rule_set"] != tag || rules[2+i]["outbound"] != "block" {
+			t.Fatalf("ads rule at %d: got %+v, want rule_set %s block", 2+i, rules[2+i], tag)
+		}
+	}
+	if rules[5]["protocol"] != "bittorrent" || rules[5]["outbound"] != "block" {
+		t.Fatalf("bt-proto rule at 5: got %+v", rules[5])
+	}
+	for i, tag := range []string{"geosite-category-public-tracker", "geosite-category-pt", "geosite-category-ipfs"} {
+		if rules[6+i]["rule_set"] != tag || rules[6+i]["outbound"] != "block" {
+			t.Fatalf("pt-tracker rule at %d: got %+v, want rule_set %s block", 6+i, rules[6+i], tag)
+		}
+	}
+	if rules[9]["port"] != 25 || rules[9]["outbound"] != "block" {
+		t.Fatalf("smtp rule at 9: got %+v, want port 25 block", rules[9])
+	}
+	if rules[10]["rule_set"] != "geosite-category-antivirus" || rules[10]["outbound"] != "block" {
+		t.Fatalf("antivirus rule at 10: got %+v", rules[10])
+	}
+	if rules[11]["rule_set"] != "geosite-category-vpnservices" || rules[11]["outbound"] != "block" {
+		t.Fatalf("competitor rule at 11: got %+v", rules[11])
+	}
+	if _, ok := rules[12]["domain_suffix"]; !ok {
+		t.Fatalf("abuse rule at 12: got %+v, want domain_suffix", rules[12])
+	}
+	if _, ok := rules[12]["domain_regex"]; !ok {
+		t.Fatalf("abuse rule at 12: got %+v, want domain_regex", rules[12])
+	}
+	if rules[12]["outbound"] != "block" {
+		t.Fatalf("abuse rule at 12: got %+v, want outbound block", rules[12])
+	}
+	// Combined route["rule_set"]: 3 ads + 3 pt + 1 av + 1 competitor.
+	sets := blockRuleSets(t, cfg)
+	if len(sets) != 8 {
+		t.Fatalf("route.rule_set: got %d entries, want 8 (3 ads + 3 pt + 1 av + 1 competitor)", len(sets))
+	}
+	wantTags := []string{
+		"geosite-category-ads-all", "hagezi-normal", "chn-adrules",
+		"geosite-category-public-tracker", "geosite-category-pt", "geosite-category-ipfs",
+		"geosite-category-antivirus", "geosite-category-vpnservices",
+	}
+	for i, tag := range wantTags {
+		assertMapValue(t, sets[i], "tag", tag)
+		assertMapValue(t, sets[i], "type", "local")
+		assertMapValue(t, sets[i], "format", "binary")
+	}
+	if _, ok := cfg["rule_set"]; ok {
+		t.Fatal("top-level rule_set emitted (must live under route)")
+	}
+	// BT-proto turns sniffing on (JSON field "sniff", not
+	// "sniff_enabled").
+	inbounds := cfg["inbounds"].([]M)
+	if inbounds[0]["sniff"] != true {
+		t.Fatalf("inbound sniff: got %v, want true with BlockBTProto on", inbounds[0]["sniff"])
+	}
+	if _, ok := inbounds[0]["sniff_override_destination"]; ok {
+		t.Fatal("sniff_override_destination must never be set")
+	}
+
+	// All off: only the private blocks, no rule_set, no sniff.
+	cfg = buildConfig(config.KernelConfig{LogLevel: "info", GeoDataDir: dir}, blockTestNodeSpec(), testUsers, kernel.TLSCert{})
+	rules = blockRouteRules(t, cfg)
+	if len(rules) != 2 {
+		t.Fatalf("rules with all toggles off: got %d, want 2 (private blocks only)", len(rules))
+	}
+	if _, ok := cfg["route"].(M)["rule_set"]; ok {
+		t.Fatal("route.rule_set emitted with all toggles off")
+	}
+	if _, ok := cfg["rule_set"]; ok {
+		t.Fatal("top-level rule_set emitted with all toggles off")
+	}
+	if _, ok := cfg["inbounds"].([]M)[0]["sniff"]; ok {
+		t.Fatal("sniff emitted with BlockBTProto off")
+	}
+
+	// All on but NO data files at all (never-brick): only the
+	// data-free rules survive — bt-proto, smtp, abuse — and the
+	// node still builds with no rule_set.
+	emptyDir := t.TempDir()
+	cfg = buildConfig(blockAllKcfg(emptyDir), blockTestNodeSpec(), testUsers, kernel.TLSCert{})
+	rules = blockRouteRules(t, cfg)
+	if len(rules) != 5 {
+		t.Fatalf("rules without data files: got %d, want 5 (2 private + bt + smtp + abuse)", len(rules))
+	}
+	if rules[2]["protocol"] != "bittorrent" {
+		t.Fatalf("bt-proto rule missing without data files: %+v", rules[2])
+	}
+	if rules[3]["port"] != 25 {
+		t.Fatalf("smtp rule missing without data files: %+v", rules[3])
+	}
+	if _, ok := rules[4]["domain_suffix"]; !ok {
+		t.Fatalf("abuse rule missing without data files: %+v", rules[4])
+	}
+	for _, tag := range wantTags {
+		if hasRuleSetRule(rules, tag) {
+			t.Fatalf("category rule emitted for %s without its data file", tag)
+		}
+	}
+	if _, ok := cfg["route"].(M)["rule_set"]; ok {
+		t.Fatal("route.rule_set emitted without data files")
+	}
+	if cfg["inbounds"].([]M)[0]["sniff"] != true {
+		t.Fatal("sniff missing with BlockBTProto on (no data files)")
+	}
+
+	// Only BlockPTTracker on, only one tracker file present: only
+	// its rule and set.
+	partialDir := t.TempDir()
+	writeBlockFixture(t, partialDir, "geosite-category-pt.srs")
+	cfg = buildConfig(config.KernelConfig{LogLevel: "info", BlockPTTracker: true, GeoDataDir: partialDir}, blockTestNodeSpec(), testUsers, kernel.TLSCert{})
+	rules = blockRouteRules(t, cfg)
+	if len(rules) != 3 {
+		t.Fatalf("rules with one tracker file: got %d, want 3 (2 private + 1 pt)", len(rules))
+	}
+	if !hasRuleSetRule(rules, "geosite-category-pt") {
+		t.Fatalf("pt rule missing for the present file: %+v", rules)
+	}
+	if hasRuleSetRule(rules, "geosite-category-public-tracker") || hasRuleSetRule(rules, "geosite-category-ipfs") {
+		t.Fatal("pt rule emitted for a missing tracker file")
+	}
+	sets = blockRuleSets(t, cfg)
+	if len(sets) != 1 {
+		t.Fatalf("route.rule_set: got %d entries, want 1", len(sets))
+	}
+	assertMapValue(t, sets[0], "tag", "geosite-category-pt")
+	assertMapValue(t, sets[0], "path", filepath.Join(partialDir, "geosite-category-pt.srs"))
+
+	// BlockAntivirus on, file missing: no rule, no rule_set.
+	cfg = buildConfig(config.KernelConfig{LogLevel: "info", BlockAntivirus: true, GeoDataDir: emptyDir}, blockTestNodeSpec(), testUsers, kernel.TLSCert{})
+	if hasRuleSetRule(blockRouteRules(t, cfg), "geosite-category-antivirus") {
+		t.Fatal("antivirus rule emitted without its data file")
+	}
+	if _, ok := cfg["route"].(M)["rule_set"]; ok {
+		t.Fatal("route.rule_set emitted for antivirus without its data file")
+	}
+
+	// BlockCompetitor on, file present: one rule + one set.
+	compDir := t.TempDir()
+	writeBlockFixture(t, compDir, "geosite-category-vpnservices.srs")
+	cfg = buildConfig(config.KernelConfig{LogLevel: "info", BlockCompetitor: true, GeoDataDir: compDir}, blockTestNodeSpec(), testUsers, kernel.TLSCert{})
+	rules = blockRouteRules(t, cfg)
+	if len(rules) != 3 {
+		t.Fatalf("rules with competitor file: got %d, want 3 (2 private + 1 competitor)", len(rules))
+	}
+	if !hasRuleSetRule(rules, "geosite-category-vpnservices") {
+		t.Fatalf("competitor rule missing: %+v", rules)
+	}
+	sets = blockRuleSets(t, cfg)
+	if len(sets) != 1 {
+		t.Fatalf("route.rule_set: got %d entries, want 1", len(sets))
+	}
+	assertMapValue(t, sets[0], "tag", "geosite-category-vpnservices")
+
+	// BlockSMTP on alone, no data files: port 25 block rule.
+	cfg = buildConfig(config.KernelConfig{LogLevel: "info", BlockSMTP: true, GeoDataDir: emptyDir}, blockTestNodeSpec(), testUsers, kernel.TLSCert{})
+	rules = blockRouteRules(t, cfg)
+	if _, ok := findBlockRule(rules, func(r M) bool { return r["port"] == 25 && r["outbound"] == "block" }); !ok {
+		t.Fatalf("smtp rule missing with BlockSMTP on: %+v", rules)
+	}
+
+	// BlockAbuse on alone, no data files: suffix + regex block rule.
+	cfg = buildConfig(config.KernelConfig{LogLevel: "info", BlockAbuse: true, GeoDataDir: emptyDir}, blockTestNodeSpec(), testUsers, kernel.TLSCert{})
+	rules = blockRouteRules(t, cfg)
+	abuse, ok := findBlockRule(rules, func(r M) bool {
+		_, hasSuffix := r["domain_suffix"]
+		_, hasRegex := r["domain_regex"]
+		return hasSuffix && hasRegex && r["outbound"] == "block"
+	})
+	if !ok {
+		t.Fatalf("abuse rule missing with BlockAbuse on: %+v", rules)
+	}
+	if !reflect.DeepEqual(abuse["domain_suffix"], []string{"xunlei.com", "sandai.net"}) {
+		t.Fatalf("abuse domain_suffix: got %v, want [xunlei.com sandai.net]", abuse["domain_suffix"])
+	}
+	if !reflect.DeepEqual(abuse["domain_regex"], blockAbuseDomainRegexes) {
+		t.Fatalf("abuse domain_regex: got %v, want %v", abuse["domain_regex"], blockAbuseDomainRegexes)
+	}
+
+	// BlockBTProto on alone: protocol rule + sniff; off: neither.
+	cfg = buildConfig(config.KernelConfig{LogLevel: "info", BlockBTProto: true, GeoDataDir: emptyDir}, blockTestNodeSpec(), testUsers, kernel.TLSCert{})
+	rules = blockRouteRules(t, cfg)
+	if _, ok := findBlockRule(rules, func(r M) bool { return r["protocol"] == "bittorrent" && r["outbound"] == "block" }); !ok {
+		t.Fatalf("bt-proto rule missing with BlockBTProto on: %+v", rules)
+	}
+	if cfg["inbounds"].([]M)[0]["sniff"] != true {
+		t.Fatal("sniff missing with BlockBTProto on")
+	}
+	cfg = buildConfig(config.KernelConfig{LogLevel: "info", GeoDataDir: emptyDir}, blockTestNodeSpec(), testUsers, kernel.TLSCert{})
+	rules = blockRouteRules(t, cfg)
+	if _, ok := findBlockRule(rules, func(r M) bool { return r["protocol"] == "bittorrent" }); ok {
+		t.Fatal("bt-proto rule emitted with BlockBTProto off")
+	}
+	if _, ok := cfg["inbounds"].([]M)[0]["sniff"]; ok {
+		t.Fatal("sniff emitted with BlockBTProto off")
+	}
+}
+
+// TestBuildConfigBlockAbuseRegexes proves the two abuse regexes
+// compile under Go regexp (RE2 — the engine sing-box uses) and match
+// the intended domains, and that the domain_suffix entries match via
+// suffix semantics (exact domain, or a subdomain of it).
+func TestBuildConfigBlockAbuseRegexes(t *testing.T) {
+	compiled := make([]*regexp.Regexp, 0, len(blockAbuseDomainRegexes))
+	for _, re := range blockAbuseDomainRegexes {
+		c, err := regexp.Compile(re)
+		if err != nil {
+			t.Fatalf("abuse regex %q does not compile under Go regexp: %v", re, err)
+		}
+		compiled = append(compiled, c)
+	}
+	// regex 0: the download-site list, bare or subdomain, listed TLDs only.
+	for _, domain := range []string{"laomoe.com", "www.laomoe.com", "jiyou.cn", "sub.mm126.xyz", "0z.cc"} {
+		if !compiled[0].MatchString(domain) {
+			t.Errorf("abuse regex 0 should match %q", domain)
+		}
+	}
+	for _, domain := range []string{"laomoe.org", "example.com"} {
+		if compiled[0].MatchString(domain) {
+			t.Errorf("abuse regex 0 should not match %q", domain)
+		}
+	}
+	// NOTE: domain_regex is an unanchored Go regexp match (same in
+	// sing-box as in xray), so "notlaomoe.com" and
+	// "laomoe.com.evil.com" DO match via the "laomoe.com"
+	// substring — that is the specified pattern's behaviour, not a
+	// test failure; the domain_suffix rule carries the exact
+	// domains for the precise match.
+	// regex 1: pages.dev hosts.
+	for _, domain := range []string{"flows.pages.dev", "miaoko.pages.dev", "x.flows.pages.dev"} {
+		if !compiled[1].MatchString(domain) {
+			t.Errorf("abuse regex 1 should match %q", domain)
+		}
+	}
+	for _, domain := range []string{"flows.example.dev", "pages.dev", "flows.pages.com"} {
+		if compiled[1].MatchString(domain) {
+			t.Errorf("abuse regex 1 should not match %q", domain)
+		}
+	}
+	// domain_suffix semantics: exact match or a dot-prefixed suffix.
+	suffixMatch := func(domain, suffix string) bool {
+		return domain == suffix || strings.HasSuffix(domain, "."+suffix)
+	}
+	for _, domain := range []string{"xunlei.com", "www.xunlei.com", "sandai.net", "dl.sandai.net"} {
+		matched := false
+		for _, suffix := range blockAbuseDomainSuffixes {
+			if suffixMatch(domain, suffix) {
+				matched = true
+			}
+		}
+		if !matched {
+			t.Errorf("domain_suffix should match %q", domain)
+		}
+	}
+	for _, domain := range []string{"notxunlei.com", "xunlei.com.evil.com", "sandai.net.cn"} {
+		for _, suffix := range blockAbuseDomainSuffixes {
+			if suffixMatch(domain, suffix) {
+				t.Errorf("domain_suffix should not match %q via %q", domain, suffix)
+			}
+		}
+	}
+}
+
+// TestBuildConfigBlockRulesParse proves the full v1.0.8 block config
+// is accepted end-to-end by the pinned sing-box: same option parse
+// Start() makes, then box.New, which loads the local .srs rule-sets
+// into the router. Fixtures are the real upstream .srs files
+// (testdata/), so a malformed rule_set declaration, a broken file
+// format, a bad port/protocol/regex field, or a bad sniff field
+// fails here — not on a live node.
+func TestBuildConfigBlockRulesParse(t *testing.T) {
+	parse := func(t *testing.T, cfg M) {
+		t.Helper()
+		data, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatalf("marshal config: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ctx = include.Context(ctx)
+		opts, err := singJSON.UnmarshalExtendedContext[option.Options](ctx, data)
+		if err != nil {
+			t.Fatalf("parse sing-box options: %v", err)
+		}
+		instance, err := box.New(box.Options{Context: ctx, Options: opts})
+		if err != nil {
+			t.Fatalf("box.New with block rules: %v", err)
+		}
+		_ = instance.Close()
+	}
+
+	// All rules on + all eight fixtures present (3 ads + 5 block).
+	dir := t.TempDir()
+	adsFixture, err := os.ReadFile(filepath.Join("testdata", "geosite-category-ads-all.srs"))
+	if err != nil {
+		t.Fatalf("read ads fixture: %v", err)
+	}
+	for _, file := range []string{"geosite-category-ads-all.srs", "hagezi-normal.srs", "chn-adrules.srs"} {
+		if err := os.WriteFile(filepath.Join(dir, file), adsFixture, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range blockAllFiles[3:] {
+		writeBlockFixture(t, dir, file)
+	}
+	cfg := buildConfig(blockAllKcfg(dir), blockTestNodeSpec(), testUsers, kernel.TLSCert{})
+	// The BT-proto parse case must prove the inbound sniffing fields
+	// parse and construct: sniff present in the built inbound map.
+	if cfg["inbounds"].([]M)[0]["sniff"] != true {
+		t.Fatal("inbound sniff missing in the all-on parse config")
+	}
+	parse(t, cfg)
+
+	// Partial case: all toggles on but only one tracker file present
+	// — the missing categories are skipped, the node still builds.
+	partialDir := t.TempDir()
+	writeBlockFixture(t, partialDir, "geosite-category-pt.srs")
+	cfg = buildConfig(blockAllKcfg(partialDir), blockTestNodeSpec(), testUsers, kernel.TLSCert{})
+	if len(blockRuleSets(t, cfg)) != 1 {
+		t.Fatalf("route.rule_set in partial case: got %d entries, want 1", len(blockRuleSets(t, cfg)))
+	}
+	parse(t, cfg)
+
+	// Data-free rules only (bt-proto + smtp + abuse, no files at
+	// all): the port/protocol/regex fields and the sniff field must
+	// still parse and construct.
+	emptyDir := t.TempDir()
+	cfg = buildConfig(blockAllKcfg(emptyDir), blockTestNodeSpec(), testUsers, kernel.TLSCert{})
+	if cfg["inbounds"].([]M)[0]["sniff"] != true {
+		t.Fatal("inbound sniff missing in the data-free parse config")
+	}
+	parse(t, cfg)
 }

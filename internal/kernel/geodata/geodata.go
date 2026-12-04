@@ -61,6 +61,52 @@ const AdRulesRuleSetFile = "chn-adrules.srs"
 // httptest server instead of the network.
 var AdRulesRuleSetURL = "https://raw.githubusercontent.com/razaxq/dns-blocklists-sing-box/rule-set/chn-adrules.srs"
 
+// Block rule-set files backing the V2bX-style block rules (v1.0.8):
+// public trackers, private trackers, IPFS, antivirus update services
+// and rival VPN services. Like the ads lists, these are per-category
+// .srs files on the rule-set branch of SagerNet/sing-geosite — the
+// release assets only carry .db, and sing-box 1.12 removed the legacy
+// geosite.db, so rule_sets are the only supported path.
+const BlockPublicTrackerRuleSetFile = "geosite-category-public-tracker.srs"
+
+// BlockPublicTrackerRuleSetURL is a var (not const) so tests can point
+// it at a local httptest server instead of the network.
+var BlockPublicTrackerRuleSetURL = "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-public-tracker.srs"
+
+const BlockPTRuleSetFile = "geosite-category-pt.srs"
+
+// BlockPTRuleSetURL is a var (not const) so tests can point it at a
+// local httptest server instead of the network.
+var BlockPTRuleSetURL = "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-pt.srs"
+
+const BlockIPFSRuleSetFile = "geosite-category-ipfs.srs"
+
+// BlockIPFSRuleSetURL is a var (not const) so tests can point it at a
+// local httptest server instead of the network.
+var BlockIPFSRuleSetURL = "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ipfs.srs"
+
+const BlockAntivirusRuleSetFile = "geosite-category-antivirus.srs"
+
+// BlockAntivirusRuleSetURL is a var (not const) so tests can point it
+// at a local httptest server instead of the network.
+var BlockAntivirusRuleSetURL = "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-antivirus.srs"
+
+const BlockVPNRuleSetFile = "geosite-category-vpnservices.srs"
+
+// BlockVPNRuleSetURL is a var (not const) so tests can point it at a
+// local httptest server instead of the network.
+var BlockVPNRuleSetURL = "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-vpnservices.srs"
+
+// BlockPTTrackerTags groups the three tracker rule-set tags (public
+// trackers, private trackers, IPFS) behind the single BT/PT block
+// rule. BlockAntivirusTag and BlockCompetitorTag are the tags behind
+// the antivirus-update and rival-VPN-services block rules.
+var BlockPTTrackerTags = []string{"geosite-category-public-tracker", "geosite-category-pt", "geosite-category-ipfs"}
+
+const BlockAntivirusTag = "geosite-category-antivirus"
+
+const BlockCompetitorTag = "geosite-category-vpnservices"
+
 // AdsRuleSet is one stacked sing-box ad-blocking rule-set: the tag used
 // in the sing-box config, the file name under the geo data dir, the
 // download URL, and the local path (filled in by ReadyAdsRuleSets).
@@ -96,6 +142,54 @@ func ReadyAdsRuleSets(dir string) []AdsRuleSet {
 	for _, rs := range SingboxAdsRuleSets() {
 		if FileReady(dir, rs.File) {
 			rs.Path = filepath.Join(dir, rs.File)
+			ready = append(ready, rs)
+		}
+	}
+	return ready
+}
+
+// SingboxBlockRuleSets is the stacked block rule-set data for the
+// sing-box kernel, in the order the block rules are emitted: public
+// trackers, private trackers, IPFS, antivirus, rival VPN services.
+// The URLs are read from the vars at call time so tests can point
+// them at a local server.
+func SingboxBlockRuleSets() []AdsRuleSet {
+	return []AdsRuleSet{
+		{Tag: "geosite-category-public-tracker", File: BlockPublicTrackerRuleSetFile, URL: BlockPublicTrackerRuleSetURL},
+		{Tag: "geosite-category-pt", File: BlockPTRuleSetFile, URL: BlockPTRuleSetURL},
+		{Tag: "geosite-category-ipfs", File: BlockIPFSRuleSetFile, URL: BlockIPFSRuleSetURL},
+		{Tag: "geosite-category-antivirus", File: BlockAntivirusRuleSetFile, URL: BlockAntivirusRuleSetURL},
+		{Tag: "geosite-category-vpnservices", File: BlockVPNRuleSetFile, URL: BlockVPNRuleSetURL},
+	}
+}
+
+// ReadyBlockRuleSets returns the stacked sing-box block rule-sets
+// whose data files are present and non-empty, with their local paths
+// filled in — only these get a block rule. A file that failed to
+// download is simply skipped, never fatal (same never-brick guard as
+// ReadyAdsRuleSets: a rule without its data file took nbnet-2006 down
+// in 2026-11-27).
+func ReadyBlockRuleSets(dir string) []AdsRuleSet {
+	ready := make([]AdsRuleSet, 0, 5)
+	for _, rs := range SingboxBlockRuleSets() {
+		if FileReady(dir, rs.File) {
+			rs.Path = filepath.Join(dir, rs.File)
+			ready = append(ready, rs)
+		}
+	}
+	return ready
+}
+
+// ReadyBlockRuleSetsFor filters ReadyBlockRuleSets to the given tags,
+// keeping the SingboxBlockRuleSets order.
+func ReadyBlockRuleSetsFor(dir string, tags ...string) []AdsRuleSet {
+	want := make(map[string]bool, len(tags))
+	for _, tag := range tags {
+		want[tag] = true
+	}
+	ready := make([]AdsRuleSet, 0, len(tags))
+	for _, rs := range ReadyBlockRuleSets(dir) {
+		if want[rs.Tag] {
 			ready = append(ready, rs)
 		}
 	}
@@ -160,11 +254,32 @@ func EnsureAdsRuleSet(dir string) error {
 	return firstErr
 }
 
+// EnsureBlockRuleSets downloads the stacked block rule-set files
+// when they are missing, empty or older than AdsRuleSetMaxAge. Same
+// semantics as EnsureAdsRuleSet: a failed download returns an error,
+// one file failing does not stop the others from being fetched, and
+// the first error is returned.
+func EnsureBlockRuleSets(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create geo_data_dir %q: %w", dir, err)
+	}
+	var firstErr error
+	for _, rs := range SingboxBlockRuleSets() {
+		if err := ensureFile(dir, rs.File, rs.URL, AdsRuleSetMaxAge, false); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
 // RefreshAdsData re-downloads the ad-blocking data for kernelType
 // ("singbox" or "xray") when it is missing, empty or older than
 // AdsRuleSetMaxAge; force ignores the age. For sing-box it refreshes
-// all three stacked rule-sets; for xray the single geosite.dat. It
-// reports whether any file content actually changed, so callers restart
+// all three stacked ads rule-sets plus the five block rule-sets
+// (v1.0.8); for xray the single geosite.dat, which covers everything.
+// It reports whether any file content actually changed, so callers restart
 // the kernel only when the rules really changed — a no-op upstream
 // never interrupts traffic. A failed download keeps the old file and
 // is reported, but it does not stop the other files from refreshing
@@ -179,6 +294,16 @@ func RefreshAdsData(dir, kernelType string, force bool) (bool, error) {
 	changed := false
 	var firstErr error
 	for _, rs := range SingboxAdsRuleSets() {
+		ok, err := refreshOneFile(dir, rs.File, rs.URL, force)
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		changed = changed || ok
+	}
+	// v1.0.8: the sing-box branch also refreshes the five block
+	// rule-sets, with the same semantics — their changed flag is ORed
+	// into the result and the first error is returned.
+	for _, rs := range SingboxBlockRuleSets() {
 		ok, err := refreshOneFile(dir, rs.File, rs.URL, force)
 		if err != nil && firstErr == nil {
 			firstErr = err

@@ -78,6 +78,19 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	if err != nil {
 		return nil, err
 	}
+	// BT protocol matching needs content sniffing on the inbound: the
+	// "protocol": ["bittorrent"] routing matcher only fires when xray
+	// has sniffed the connection's protocol. Minimal shape only —
+	// {"enabled": true} — no destOverride (would change where traffic
+	// goes), no metadataOnly/routeOnly (would change routing behavior).
+	// Verified against the pinned xray source:
+	// infra/conf/xray.go SniffingConfig (json "enabled",
+	// "destOverride", "domainsExcluded", "metadataOnly", "routeOnly")
+	// attached to InboundDetourConfig via json:"sniffing". Off means no
+	// sniffing key at all, so other protocols are untouched.
+	if kcfg.BlockBTProto && inbound != nil {
+		inbound["sniffing"] = M{"enabled": true}
+	}
 	if inbound != nil {
 		cfg["inbounds"] = []M{inbound}
 	} else {
@@ -89,18 +102,14 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	// Merge panel routes and static config routes
 	cfg["routing"] = buildRouting(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute))
 
-	// Built-in ad-blocking (v1.0.5, local flag kernel.block_ads). xray
-	// still reads geosite.dat natively, so the rule references the
-	// category directly — but only when the data file is actually
-	// present, so a failed download can never take the node down
-	// (2026-11-27 incident). Inserted right after the private-IP block.
-	if kcfg.BlockAds && geodata.FileReady(geoDataDir(kcfg), "geosite.dat") {
+	// Built-in route-block rules (v1.0.5 ads, v1.0.8 V2bX rules), spliced
+	// once right after the private-IP block. See buildBlockRules.
+	if blockRules := buildBlockRules(kcfg); len(blockRules) > 0 {
 		if routing, ok := cfg["routing"].(M); ok {
 			if rules, ok := routing["rules"].([]M); ok && len(rules) > 0 {
-				ads := M{"type": "field", "domain": []string{"geosite:category-ads-all"}, "outboundTag": "block"}
-				out := make([]M, 0, len(rules)+1)
+				out := make([]M, 0, len(rules)+len(blockRules))
 				out = append(out, rules[0])
-				out = append(out, ads)
+				out = append(out, blockRules...)
 				out = append(out, rules[1:]...)
 				routing["rules"] = out
 			}
@@ -109,6 +118,50 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 
 	mergeCustomXray(cfg, kcfg)
 	return cfg, nil
+}
+
+// buildBlockRules collects the built-in route-block rules enabled in
+// kcfg, in the order they are spliced after the private-IP block:
+// ads first (preserves its v1.0.5 position), then bt-proto, pt-tracker,
+// smtp, antivirus, competitor, abuse. All rules route to outboundTag
+// "block". Geosite rules are gated on geosite.dat actually being
+// present, so a failed download can never take the node down
+// (2026-11-27 incident); the port and domain-literal rules need no
+// data file. xray reads geosite.dat natively, so the geosite rules
+// reference the categories directly.
+func buildBlockRules(kcfg config.KernelConfig) []M {
+	var rules []M
+	geoReady := geodata.FileReady(geoDataDir(kcfg), "geosite.dat")
+
+	if kcfg.BlockAds && geoReady {
+		rules = append(rules, M{"type": "field", "domain": []string{"geosite:category-ads-all"}, "outboundTag": "block"})
+	}
+	if kcfg.BlockBTProto {
+		rules = append(rules, M{"type": "field", "protocol": []string{"bittorrent"}, "outboundTag": "block"})
+	}
+	if kcfg.BlockPTTracker && geoReady {
+		rules = append(rules, M{"type": "field", "domain": []string{"geosite:category-public-tracker", "geosite:category-pt", "geosite:category-ipfs"}, "outboundTag": "block"})
+	}
+	if kcfg.BlockSMTP {
+		rules = append(rules, M{"type": "field", "port": 25, "outboundTag": "block"})
+	}
+	if kcfg.BlockAntivirus && geoReady {
+		rules = append(rules, M{"type": "field", "domain": []string{"geosite:category-antivirus"}, "outboundTag": "block"})
+	}
+	if kcfg.BlockCompetitor && geoReady {
+		rules = append(rules, M{"type": "field", "domain": []string{"geosite:category-vpnservices"}, "outboundTag": "block"})
+	}
+	if kcfg.BlockAbuse {
+		// The two regexes are verbatim from V2bX (raw literals so the
+		// backslashes reach xray unchanged).
+		rules = append(rules, M{"type": "field", "domain": []string{
+			"domain:xunlei.com",
+			"domain:sandai.net",
+			`regexp:(.*\.|)(laomoe|jiyou|ssss|lolicp|vv1234|0z|4321q|868123|ksweb|mm126)\.(com|cloud|fun|cn|gs|xyz|cc)`,
+			`regexp:(flows|miaoko)\.(pages)\.(dev)`,
+		}, "outboundTag": "block"})
+	}
+	return rules
 }
 
 // outboundConfigToXray converts a structured OutboundConfig (from the panel)

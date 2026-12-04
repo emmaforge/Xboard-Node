@@ -223,10 +223,19 @@ func TestRefreshAdsData(t *testing.T) {
 		AdsRuleSetFile:     []byte("srs-v1"),
 		HageziRuleSetFile:  []byte("hagezi-v1"),
 		AdRulesRuleSetFile: []byte("adrules-v1"),
+		// Block rule-sets must be served locally too: the sing-box
+		// branch of RefreshAdsData refreshes them as well (v1.0.8),
+		// and this test must stay hermetic.
+		BlockPublicTrackerRuleSetFile: []byte("tracker-v1"),
+		BlockPTRuleSetFile:            []byte("pt-v1"),
+		BlockIPFSRuleSetFile:          []byte("ipfs-v1"),
+		BlockAntivirusRuleSetFile:     []byte("av-v1"),
+		BlockVPNRuleSetFile:           []byte("vpn-v1"),
 	}
 	hits := map[string]int{}
 	srv := serveAdsRuleSets(t, contents, hits)
 	overrideAdsURLs(t, srv.URL)
+	overrideBlockURLs(t, srv.URL)
 
 	dir := t.TempDir()
 
@@ -371,5 +380,270 @@ func TestEnsureAdsRuleSetStale(t *testing.T) {
 		if got, _ := os.ReadFile(filepath.Join(dir, file)); string(got) != string(want) {
 			t.Fatalf("%s content = %q, want %q", file, got, want)
 		}
+	}
+}
+
+// overrideBlockURLs points all five block rule-set URLs at a local test
+// server, restoring them when the test ends.
+func overrideBlockURLs(t *testing.T, base string) {
+	t.Helper()
+	old1, old2, old3, old4, old5 := BlockPublicTrackerRuleSetURL, BlockPTRuleSetURL, BlockIPFSRuleSetURL, BlockAntivirusRuleSetURL, BlockVPNRuleSetURL
+	BlockPublicTrackerRuleSetURL = base + "/" + BlockPublicTrackerRuleSetFile
+	BlockPTRuleSetURL = base + "/" + BlockPTRuleSetFile
+	BlockIPFSRuleSetURL = base + "/" + BlockIPFSRuleSetFile
+	BlockAntivirusRuleSetURL = base + "/" + BlockAntivirusRuleSetFile
+	BlockVPNRuleSetURL = base + "/" + BlockVPNRuleSetFile
+	t.Cleanup(func() {
+		BlockPublicTrackerRuleSetURL, BlockPTRuleSetURL, BlockIPFSRuleSetURL, BlockAntivirusRuleSetURL, BlockVPNRuleSetURL = old1, old2, old3, old4, old5
+	})
+}
+
+// serveBlockRuleSets serves the five block rule-set files from contents
+// (keyed by file name) and counts hits per file. Same shape as
+// serveAdsRuleSets: no .sha256 sidecar is served, matching the upstream
+// rule-set branch.
+func serveBlockRuleSets(t *testing.T, contents map[string][]byte, hits map[string]int) *httptest.Server {
+	t.Helper()
+	return serveAdsRuleSets(t, contents, hits)
+}
+
+// blockRuleSetFiles is the five block rule-set file names in
+// SingboxBlockRuleSets order.
+func blockRuleSetFiles() []string {
+	return []string{
+		BlockPublicTrackerRuleSetFile,
+		BlockPTRuleSetFile,
+		BlockIPFSRuleSetFile,
+		BlockAntivirusRuleSetFile,
+		BlockVPNRuleSetFile,
+	}
+}
+
+func TestEnsureBlockRuleSets(t *testing.T) {
+	contents := map[string][]byte{
+		BlockPublicTrackerRuleSetFile: []byte("fake-srs-public-tracker"),
+		BlockPTRuleSetFile:            []byte("fake-srs-pt"),
+		BlockIPFSRuleSetFile:          []byte("fake-srs-ipfs"),
+		BlockAntivirusRuleSetFile:     []byte("fake-srs-antivirus"),
+		BlockVPNRuleSetFile:           []byte("fake-srs-vpnservices"),
+	}
+	hits := map[string]int{}
+	srv := serveBlockRuleSets(t, contents, hits)
+	overrideBlockURLs(t, srv.URL)
+
+	dir := t.TempDir()
+	if len(ReadyBlockRuleSets(dir)) != 0 {
+		t.Fatal("ReadyBlockRuleSets on empty dir")
+	}
+	if err := EnsureBlockRuleSets(dir); err != nil {
+		t.Fatalf("EnsureBlockRuleSets: %v", err)
+	}
+	for file, want := range contents {
+		got, err := os.ReadFile(filepath.Join(dir, file))
+		if err != nil {
+			t.Fatalf("read %s: %v", file, err)
+		}
+		if string(got) != string(want) {
+			t.Fatalf("%s content = %q, want %q", file, got, want)
+		}
+		if hits[file] != 1 {
+			t.Fatalf("%s hits = %d, want 1", file, hits[file])
+		}
+	}
+	ready := ReadyBlockRuleSets(dir)
+	if len(ready) != 5 {
+		t.Fatalf("ReadyBlockRuleSets = %d, want 5", len(ready))
+	}
+	wantTags := []string{"geosite-category-public-tracker", "geosite-category-pt", "geosite-category-ipfs", "geosite-category-antivirus", "geosite-category-vpnservices"}
+	for i, rs := range ready {
+		if rs.Tag != wantTags[i] {
+			t.Fatalf("ready[%d].Tag = %q, want %q", i, rs.Tag, wantTags[i])
+		}
+		if rs.Path != filepath.Join(dir, rs.File) {
+			t.Fatalf("ready[%d].Path = %q, want %q", i, rs.Path, filepath.Join(dir, rs.File))
+		}
+	}
+	// ReadyBlockRuleSetsFor with the PT tracker tags returns exactly
+	// the three tracker sets, in order.
+	pt := ReadyBlockRuleSetsFor(dir, BlockPTTrackerTags...)
+	if len(pt) != 3 {
+		t.Fatalf("ReadyBlockRuleSetsFor(PT tags) = %d, want 3", len(pt))
+	}
+	for i, tag := range BlockPTTrackerTags {
+		if pt[i].Tag != tag {
+			t.Fatalf("pt[%d].Tag = %q, want %q", i, pt[i].Tag, tag)
+		}
+	}
+	// Single-tag filters.
+	av := ReadyBlockRuleSetsFor(dir, BlockAntivirusTag)
+	if len(av) != 1 || av[0].Tag != BlockAntivirusTag {
+		t.Fatalf("ReadyBlockRuleSetsFor(antivirus) = %+v, want 1 antivirus set", av)
+	}
+	comp := ReadyBlockRuleSetsFor(dir, BlockCompetitorTag)
+	if len(comp) != 1 || comp[0].Tag != BlockCompetitorTag {
+		t.Fatalf("ReadyBlockRuleSetsFor(competitor) = %+v, want 1 vpnservices set", comp)
+	}
+	// Second call keeps the existing files (no re-download).
+	if err := EnsureBlockRuleSets(dir); err != nil {
+		t.Fatalf("second EnsureBlockRuleSets: %v", err)
+	}
+	for file := range contents {
+		if hits[file] != 1 {
+			t.Fatalf("%s hits after second ensure = %d, want 1", file, hits[file])
+		}
+	}
+}
+
+// TestReadyBlockRuleSets: only files that are present and non-empty get
+// a block rule — a failed download degrades to the remaining lists
+// instead of taking the node down.
+func TestReadyBlockRuleSets(t *testing.T) {
+	dir := t.TempDir()
+	if got := ReadyBlockRuleSets(dir); len(got) != 0 {
+		t.Fatalf("empty dir: %v", got)
+	}
+	// Two of five present (pt failed to download, the rest missing):
+	// those two, in stack order, with their local paths. An empty file
+	// counts as missing.
+	if err := os.WriteFile(filepath.Join(dir, BlockPublicTrackerRuleSetFile), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, BlockAntivirusRuleSetFile), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, BlockPTRuleSetFile), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ready := ReadyBlockRuleSets(dir)
+	if len(ready) != 2 {
+		t.Fatalf("ready = %d, want 2", len(ready))
+	}
+	if ready[0].Tag != "geosite-category-public-tracker" || ready[1].Tag != "geosite-category-antivirus" {
+		t.Fatalf("ready tags = %+v, want public-tracker + antivirus in order", ready)
+	}
+	if ready[0].Path != filepath.Join(dir, BlockPublicTrackerRuleSetFile) {
+		t.Fatalf("ready[0].Path = %q", ready[0].Path)
+	}
+	// A tag whose file is empty/missing filters to nothing.
+	if got := ReadyBlockRuleSetsFor(dir, "geosite-category-pt"); len(got) != 0 {
+		t.Fatalf("ReadyBlockRuleSetsFor(pt on empty file) = %v, want empty", got)
+	}
+	if got := ReadyBlockRuleSetsFor(dir, "geosite-category-nope"); len(got) != 0 {
+		t.Fatalf("ReadyBlockRuleSetsFor(unknown tag) = %v, want empty", got)
+	}
+}
+
+// TestRefreshAdsDataBlockRuleSets covers the v1.0.8 block rule-sets in
+// the sing-box branch of RefreshAdsData: missing files are downloaded,
+// fresh files are left alone (no HTTP hit), a stale file is
+// re-downloaded, and changed is true only when some content actually
+// differs. The ads rule-sets are served by the same local server so
+// the refresh stays hermetic.
+func TestRefreshAdsDataBlockRuleSets(t *testing.T) {
+	contents := map[string][]byte{
+		AdsRuleSetFile:                []byte("srs-v1"),
+		HageziRuleSetFile:             []byte("hagezi-v1"),
+		AdRulesRuleSetFile:            []byte("adrules-v1"),
+		BlockPublicTrackerRuleSetFile: []byte("tracker-v1"),
+		BlockPTRuleSetFile:            []byte("pt-v1"),
+		BlockIPFSRuleSetFile:          []byte("ipfs-v1"),
+		BlockAntivirusRuleSetFile:     []byte("av-v1"),
+		BlockVPNRuleSetFile:           []byte("vpn-v1"),
+	}
+	blockFiles := blockRuleSetFiles()
+	hits := map[string]int{}
+	srv := serveAdsRuleSets(t, contents, hits)
+	overrideAdsURLs(t, srv.URL)
+	overrideBlockURLs(t, srv.URL)
+
+	dir := t.TempDir()
+
+	// Missing: all five block files download, changed.
+	changed, err := RefreshAdsData(dir, "singbox", false)
+	if err != nil || !changed {
+		t.Fatalf("missing: changed=%v err=%v", changed, err)
+	}
+	for _, file := range blockFiles {
+		if got, _ := os.ReadFile(filepath.Join(dir, file)); string(got) != string(contents[file]) {
+			t.Fatalf("%s content = %q, want %q", file, got, contents[file])
+		}
+		if hits[file] != 1 {
+			t.Fatalf("%s hits = %d, want 1", file, hits[file])
+		}
+	}
+
+	// Fresh, same content: no download at all.
+	changed, err = RefreshAdsData(dir, "singbox", false)
+	if err != nil || changed {
+		t.Fatalf("fresh: changed=%v err=%v", changed, err)
+	}
+	for _, file := range blockFiles {
+		if hits[file] != 1 {
+			t.Fatalf("%s hits = %d, want 1 (no re-download for fresh files)", file, hits[file])
+		}
+	}
+
+	// Stale ONE file, upstream changed: re-downloads just that file,
+	// changed — the daemon must restart for it.
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	if err := os.Chtimes(filepath.Join(dir, BlockPTRuleSetFile), old, old); err != nil {
+		t.Fatal(err)
+	}
+	contents[BlockPTRuleSetFile] = []byte("pt-v2")
+	changed, err = RefreshAdsData(dir, "singbox", false)
+	if err != nil || !changed {
+		t.Fatalf("stale+changed: changed=%v err=%v", changed, err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, BlockPTRuleSetFile)); string(got) != "pt-v2" {
+		t.Fatalf("content = %q, want pt-v2", got)
+	}
+	for _, file := range blockFiles {
+		want := 1
+		if file == BlockPTRuleSetFile {
+			want = 2
+		}
+		if hits[file] != want {
+			t.Fatalf("hits[%s] = %d, want %d (only the stale file re-downloaded)", file, hits[file], want)
+		}
+	}
+
+	// Stale, upstream identical: re-downloads but changed is false,
+	// so the daemon must NOT restart the kernel for it.
+	if err := os.Chtimes(filepath.Join(dir, BlockPTRuleSetFile), old, old); err != nil {
+		t.Fatal(err)
+	}
+	changed, err = RefreshAdsData(dir, "singbox", false)
+	if err != nil || changed {
+		t.Fatalf("stale+identical: changed=%v err=%v", changed, err)
+	}
+
+	// Force on fresh files with changed content: re-downloads, changed.
+	contents[BlockAntivirusRuleSetFile] = []byte("av-v2")
+	changed, err = RefreshAdsData(dir, "singbox", true)
+	if err != nil || !changed {
+		t.Fatalf("force: changed=%v err=%v", changed, err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, BlockAntivirusRuleSetFile)); string(got) != "av-v2" {
+		t.Fatalf("content = %q, want av-v2", got)
+	}
+
+	// Download failure with stale files: error, changed is false, old
+	// files intact. (Ads files are fresh after the force step, so only
+	// the stale block files hit the closed server.)
+	srv.Close()
+	for _, file := range blockFiles {
+		if err := os.Chtimes(filepath.Join(dir, file), old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changed, err = RefreshAdsData(dir, "singbox", false)
+	if err == nil || changed {
+		t.Fatalf("failed download: changed=%v err=%v", changed, err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, BlockPTRuleSetFile)); string(got) != "pt-v2" {
+		t.Fatalf("content after failed refresh = %q, want pt-v2 (old file kept)", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, BlockAntivirusRuleSetFile)); string(got) != "av-v2" {
+		t.Fatalf("av content after failed refresh = %q, want av-v2", got)
 	}
 }

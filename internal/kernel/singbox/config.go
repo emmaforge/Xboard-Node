@@ -19,6 +19,19 @@ import (
 // M is a shorthand for building JSON-like maps
 type M = map[string]interface{}
 
+// blockAbuseDomainSuffixes / blockAbuseDomainRegexes are the
+// v1.0.8 block-abuse rule's match lists (mirroring the xray kernel's
+// `domain:` entries, which are suffix-match — hence domain_suffix,
+// not domain, on this side). The regexes run under Go regexp (RE2),
+// the same engine sing-box uses, so the test compiles them with
+// regexp.Compile and checks the match behaviour directly.
+var blockAbuseDomainSuffixes = []string{"xunlei.com", "sandai.net"}
+
+var blockAbuseDomainRegexes = []string{
+	`(.*\.|)(laomoe|jiyou|ssss|lolicp|vv1234|0z|4321q|868123|ksweb|mm126)\.(com|cloud|fun|cn|gs|xyz|cc)`,
+	`(flows|miaoko)\.(pages)\.(dev)`,
+}
+
 func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	var outbounds []M
 	tags := make(map[string]bool)
@@ -57,45 +70,112 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	inbound := buildInbound(nc, users, tc)
 	if inbound != nil {
 		cfg["inbounds"] = []M{inbound}
+		// BT-proto blocking (v1.0.8) needs protocol sniffing so the
+		// "bittorrent" rule can match: without sniff the router only
+		// sees the raw stream. Gated strictly on the toggle — off
+		// means no sniff fields at all. The JSON field is "sniff"
+		// (option/inbound.go:53, InboundOptions.SniffEnabled), NOT
+		// "sniff_enabled". sniff_override_destination is deliberately
+		// NOT set: it would rewrite destinations and change routing
+		// behaviour. buildInbound's signature is untouched.
+		if kcfg.BlockBTProto {
+			inbound["sniff"] = true
+		}
 	}
 
 	// Merge panel routes and static config routes
 	cfg["route"] = buildRoutes(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute))
 
-	// Built-in ad-blocking (v1.0.5, local flag kernel.block_ads). One
-	// block rule is emitted per stacked .srs rule-set whose data file
-	// is actually present (v1.0.7: SagerNet + hagezi-normal +
-	// chn-adrules), so a failed download can never take the node down
-	// (2026-11-27 incident: a geosite rule without its data file
-	// killed nbnet-2006) — a missing file is simply skipped and the
-	// remaining lists keep blocking. sing-box 1.12 removed the legacy
-	// geosite.db, so the rules match through local .srs rule_sets, not
-	// a geosite: field.
-	if kcfg.BlockAds {
-		if ready := geodata.ReadyAdsRuleSets(geoDataDir(kcfg)); len(ready) > 0 {
-			if route, ok := cfg["route"].(M); ok {
-				rules := make([]M, 0, len(ready))
-				sets := make([]M, 0, len(ready))
-				for _, rs := range ready {
-					rules = append(rules, M{
-						"rule_set": rs.Tag,
-						"outbound": "block",
-					})
-					sets = append(sets, M{
-						"tag":    rs.Tag,
-						"type":   "local",
-						"format": "binary",
-						"path":   rs.Path,
-					})
-				}
-				if existing, ok := route["rules"].([]M); ok {
-					route["rules"] = insertAfterPrivateBlocks(existing, rules)
-				}
-				// rule_set lives under "route" in this sing-box version,
-				// NOT at the top level — a top-level entry is rejected
-				// by the option parser ("unknown field rule_set") and
-				// the toggle would silently fail to start (caught by
-				// the parse test, 2026-11-27). Same placement as
+	// Built-in block rules: ad-blocking (v1.0.5, stacked to three
+	// rule-sets in v1.0.7) plus the v1.0.8 route-block rules. All of
+	// them are built into ONE rules slice and ONE sets slice, then
+	// inserted with a single insertAfterPrivateBlocks call and a
+	// single route["rule_set"] assignment — a second assignment
+	// would clobber the ads sets. Order after the private blocks:
+	// ads first (preserving current behaviour), then bt-proto,
+	// pt-tracker, smtp, antivirus, competitor, abuse.
+	//
+	// Category rules (ads, pt-tracker, antivirus, competitor) emit
+	// one block rule per stacked .srs rule-set whose data file is
+	// actually present, so a failed download can never take the
+	// node down (2026-11-27 incident: a geosite rule without its
+	// data file killed nbnet-2006) — a missing file is simply
+	// skipped and the remaining lists keep blocking. sing-box 1.12
+	// removed the legacy geosite.db, so the rules match through
+	// local .srs rule_sets, not a geosite: field.
+	if route, ok := cfg["route"].(M); ok {
+		var rules []M
+		var sets []M
+		addRuleSet := func(rs geodata.AdsRuleSet) {
+			rules = append(rules, M{
+				"rule_set": rs.Tag,
+				"outbound": "block",
+			})
+			sets = append(sets, M{
+				"tag":    rs.Tag,
+				"type":   "local",
+				"format": "binary",
+				"path":   rs.Path,
+			})
+		}
+		if kcfg.BlockAds {
+			for _, rs := range geodata.ReadyAdsRuleSets(geoDataDir(kcfg)) {
+				addRuleSet(rs)
+			}
+		}
+		if kcfg.BlockBTProto {
+			// "protocol" is badoption.Listable[string]
+			// (option/rule.go:74), so a bare string parses.
+			rules = append(rules, M{
+				"protocol": "bittorrent",
+				"outbound": "block",
+			})
+		}
+		if kcfg.BlockPTTracker {
+			for _, rs := range geodata.ReadyBlockRuleSetsFor(geoDataDir(kcfg), geodata.BlockPTTrackerTags...) {
+				addRuleSet(rs)
+			}
+		}
+		if kcfg.BlockSMTP {
+			// "port" is badoption.Listable[uint16]
+			// (option/rule.go:89), so a bare int parses.
+			rules = append(rules, M{
+				"port":     25,
+				"outbound": "block",
+			})
+		}
+		if kcfg.BlockAntivirus {
+			for _, rs := range geodata.ReadyBlockRuleSetsFor(geoDataDir(kcfg), geodata.BlockAntivirusTag) {
+				addRuleSet(rs)
+			}
+		}
+		if kcfg.BlockCompetitor {
+			for _, rs := range geodata.ReadyBlockRuleSetsFor(geoDataDir(kcfg), geodata.BlockCompetitorTag) {
+				addRuleSet(rs)
+			}
+		}
+		if kcfg.BlockAbuse {
+			// domain_suffix (NOT domain): xray's `domain:` prefix
+			// is suffix-match, so both kernels must match the same
+			// domains. "domain_regex" is a real field
+			// (option/rule.go:79).
+			rules = append(rules, M{
+				"domain_suffix": copyStrings(blockAbuseDomainSuffixes),
+				"domain_regex":  copyStrings(blockAbuseDomainRegexes),
+				"outbound":      "block",
+			})
+		}
+		if len(rules) > 0 {
+			if existing, ok := route["rules"].([]M); ok {
+				route["rules"] = insertAfterPrivateBlocks(existing, rules)
+			}
+			if len(sets) > 0 {
+				// rule_set lives under "route" in this sing-box
+				// version, NOT at the top level — a top-level
+				// entry is rejected by the option parser
+				// ("unknown field rule_set") and the toggle would
+				// silently fail to start (caught by the parse
+				// test, 2026-11-27). Same placement as
 				// mergeCustomSingbox's custom rule_sets
 				// (route["rule_set"]).
 				route["rule_set"] = sets

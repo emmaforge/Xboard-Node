@@ -150,6 +150,39 @@ type KernelConfig struct {
 	// emitted when its data file is actually present, so a failed
 	// download can never take the node down (see geodata.EnsureAdsRuleSet).
 	BlockAds bool `yaml:"block_ads"`
+
+	// BlockBTProto enables the V2bX block-bt-proto rule (v1.0.8): the
+	// node blocks bittorrent protocol traffic. Requires sniffing on the
+	// inbound (gated strictly on this toggle — off means no sniffing).
+	BlockBTProto bool `yaml:"block_bt_proto"`
+
+	// BlockPTTracker enables the V2bX block-bt-pt-tracker rule (v1.0.8):
+	// the node blocks the geosite category-public-tracker, category-pt
+	// and category-ipfs domain sets. sing-box matches them through
+	// local .srs rule_sets, xray through its native geosite.dat. Like
+	// BlockAds, a rule is only emitted when its data file is present.
+	BlockPTTracker bool `yaml:"block_pt_tracker"`
+
+	// BlockSMTP enables the V2bX block-smtp rule (v1.0.8): the node
+	// blocks outbound connections to TCP/UDP port 25, so the node
+	// cannot be used to send mail/spam.
+	BlockSMTP bool `yaml:"block_smtp"`
+
+	// BlockAntivirus enables the V2bX block-antivirus rule (v1.0.8):
+	// the node blocks the geosite category-antivirus domain set
+	// (sing-box: local .srs rule_set; xray: native geosite.dat).
+	BlockAntivirus bool `yaml:"block_antivirus"`
+
+	// BlockCompetitor enables the V2bX block-competitor rule (v1.0.8):
+	// the node blocks the geosite category-vpnservices domain set —
+	// other VPN/proxy services (sing-box: local .srs rule_set; xray:
+	// native geosite.dat).
+	BlockCompetitor bool `yaml:"block_competitor"`
+
+	// BlockAbuse enables the V2bX block-abuse rule (v1.0.8): the node
+	// blocks xunlei.com / sandai.net and the V2bX abuse regexes
+	// (piracy/edge domains). No geo data file needed.
+	BlockAbuse bool `yaml:"block_abuse"`
 }
 
 type CertConfig struct {

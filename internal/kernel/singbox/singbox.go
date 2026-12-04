@@ -122,6 +122,16 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 		}
 	}
 
+	// Built-in route-block rules (v1.0.8): fetch the .srs rule-sets
+	// before the config is built. Same warn-only contract as the ads
+	// block — buildConfig skips a category rule whose file is absent,
+	// so the node keeps running.
+	if s.cfg.BlockPTTracker || s.cfg.BlockAntivirus || s.cfg.BlockCompetitor {
+		if err := geodata.EnsureBlockRuleSets(geoDataDir(s.cfg)); err != nil {
+			nlog.Core().Warn("block rule-set unavailable, route-block rules disabled for this start", "error", err)
+		}
+	}
+
 	// Build and parse the replacement configuration BEFORE touching the
 	// running instance: a parse-level bad config (bad transport, bad TLS
 	// material, unknown option field) is rejected here while the old
