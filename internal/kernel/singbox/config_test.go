@@ -209,6 +209,156 @@ func TestBuildInbound_VMess_WithHTTPUpgrade(t *testing.T) {
 	assertMapValue(t, transport, "host", "example.com")
 }
 
+// --- TCP + HTTP camouflage (header) ---
+//
+// The panel sends a TCP+HTTP node as network "tcp" plus
+// network_settings.header in the V2Ray/Xray JSON shape:
+// {"type": "http", "request": {"path": ["/"], "method": "GET",
+// "headers": {...}, "version": "1.1"}, "response": {...}}.
+// applyTransport used to return early for network "tcp" and drop the
+// header entirely, so the inbound ran bare TCP while the client sent
+// HTTP-wrapped data and the handshake failed (VMess "bad request").
+
+// tcpHTTPHeaderSettings builds the panel's network_settings.header
+// value for tests.
+func tcpHTTPHeaderSettings(headers map[string]interface{}) map[string]interface{} {
+	return map[string]interface{}{
+		"type": "http",
+		"request": map[string]interface{}{
+			"path":    []interface{}{"/"},
+			"method":  "GET",
+			"headers": headers,
+			"version": "1.1",
+		},
+		"response": map[string]interface{}{
+			"reason":  "OK",
+			"status":  "200",
+			"version": "1.1",
+		},
+	}
+}
+
+func TestBuildInbound_VMess_TCPHTTP_EmptyHeaders(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "vmess",
+		ServerPort: 8283,
+		Network:    "tcp",
+		NetworkSettings: map[string]interface{}{
+			"header": tcpHTTPHeaderSettings(map[string]interface{}{}),
+		},
+	}
+	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	transport, ok := inbound["transport"].(M)
+	if !ok {
+		t.Fatalf("TCP+HTTP node must have a transport, got none (bare TCP)")
+	}
+	assertMapValue(t, transport, "type", "http")
+	assertMapValue(t, transport, "path", "/")
+	assertMapValue(t, transport, "method", "GET")
+	// Empty panel headers must NOT restrict Host: no host key, so the
+	// server accepts any client Host (free-flow usage).
+	if _, ok := transport["host"]; ok {
+		t.Errorf("empty headers must not set transport host, got %v", transport["host"])
+	}
+	if _, ok := transport["headers"]; ok {
+		t.Errorf("empty headers must not set transport headers, got %v", transport["headers"])
+	}
+}
+
+func TestBuildInbound_VLESS_TCPHTTP_WithHost(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "vless",
+		ServerPort: 801,
+		Network:    "tcp",
+		NetworkSettings: map[string]interface{}{
+			"header": tcpHTTPHeaderSettings(map[string]interface{}{
+				"Host":       "example.com",
+				"User-Agent": "Mozilla/5.0",
+			}),
+		},
+	}
+	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	transport, ok := inbound["transport"].(M)
+	if !ok {
+		t.Fatalf("TCP+HTTP node must have a transport, got none (bare TCP)")
+	}
+	assertMapValue(t, transport, "type", "http")
+	assertMapValue(t, transport, "path", "/")
+	assertMapValue(t, transport, "method", "GET")
+	assertMapValue(t, transport, "host", "example.com")
+	// The Host header is promoted to the transport host field; the
+	// remaining headers stay as response headers.
+	headers, ok := transport["headers"].(M)
+	if !ok {
+		t.Fatalf("transport headers missing, got %v", transport["headers"])
+	}
+	assertMapValue(t, headers, "User-Agent", "Mozilla/5.0")
+	if _, ok := headers["Host"]; ok {
+		t.Errorf("Host must be promoted to transport host, not left in headers")
+	}
+}
+
+func TestBuildInbound_VMess_TCP_NoHeader(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "vmess",
+		ServerPort: 8283,
+		Network:    "tcp",
+	}
+	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	if _, ok := inbound["transport"]; ok {
+		t.Errorf("plain TCP node without an http header must stay bare TCP, got transport %v", inbound["transport"])
+	}
+}
+
+func TestBuildInbound_VMess_TCPHTTP_HeaderTypeNone(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "vmess",
+		ServerPort: 8283,
+		Network:    "tcp",
+		NetworkSettings: map[string]interface{}{
+			"header": map[string]interface{}{"type": "none"},
+		},
+	}
+	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	if _, ok := inbound["transport"]; ok {
+		t.Errorf("TCP node with a non-http header must stay bare TCP, got transport %v", inbound["transport"])
+	}
+}
+
+// TestBuildConfig_VMess_TCPHTTP_LoadsInSingBox proves the generated
+// TCP+HTTP config is accepted end-to-end by the pinned sing-box: the
+// option parse Start() makes, then box.New, which constructs the
+// v2rayhttp server. A malformed transport (wrong field names/types)
+// fails here — not on a live node.
+func TestBuildConfig_VMess_TCPHTTP_LoadsInSingBox(t *testing.T) {
+	nc := &panel.NodeConfig{
+		Protocol:   "vmess",
+		ServerPort: 8283,
+		Network:    "tcp",
+		NetworkSettings: map[string]interface{}{
+			"header": tcpHTTPHeaderSettings(map[string]interface{}{}),
+		},
+	}
+	kcfg := config.KernelConfig{LogLevel: "info"}
+	cfg := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx = include.Context(ctx)
+	opts, err := singJSON.UnmarshalExtendedContext[option.Options](ctx, data)
+	if err != nil {
+		t.Fatalf("parse sing-box options: %v", err)
+	}
+	instance, err := box.New(box.Options{Context: ctx, Options: opts})
+	if err != nil {
+		t.Fatalf("box.New with TCP+HTTP transport: %v", err)
+	}
+	_ = instance.Close()
+}
+
 // --- VLESS ---
 
 func TestBuildInbound_VLESS(t *testing.T) {

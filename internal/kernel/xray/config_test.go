@@ -281,6 +281,196 @@ func TestBuildConfig_VLESS_Flow(t *testing.T) {
 	}
 }
 
+// --- TCP + HTTP camouflage (header) ---
+//
+// The panel sends a TCP+HTTP node as network "tcp" plus
+// network_settings.header in the V2Ray/Xray JSON shape:
+// {"type": "http", "request": {"path": ["/"], "method": "GET",
+// "headers": {...}, "version": "1.1"}, "response": {...}}.
+// applyStreamSettings used to hit `case "tcp": // default, no extra
+// settings` and drop the header entirely, so the inbound ran bare TCP
+// while the client sent HTTP-wrapped data and the handshake failed
+// (VMess "bad request").
+
+// tcpHTTPHeaderSettings builds the panel's network_settings.header
+// value for tests.
+func tcpHTTPHeaderSettings(headers map[string]interface{}) map[string]interface{} {
+	return map[string]interface{}{
+		"type": "http",
+		"request": map[string]interface{}{
+			"path":    []interface{}{"/"},
+			"method":  "GET",
+			"headers": headers,
+			"version": "1.1",
+		},
+		"response": map[string]interface{}{
+			"reason":  "OK",
+			"status":  "200",
+			"version": "1.1",
+		},
+	}
+}
+
+// tcpHTTPStreamSettings builds a config for a TCP+HTTP node and returns
+// its streamSettings map.
+func tcpHTTPStreamSettings(t *testing.T, nc panel.NodeConfig) map[string]interface{} {
+	t.Helper()
+	cfg, err := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	if err != nil {
+		t.Fatalf("buildConfig() error = %v", err)
+	}
+	data, _ := json.Marshal(cfg)
+	var parsed map[string]interface{}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatalf("unmarshal config: %v", err)
+	}
+	inbounds := parsed["inbounds"].([]interface{})
+	ib := inbounds[0].(map[string]interface{})
+	ss, ok := ib["streamSettings"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("streamSettings missing, got %v", ib["streamSettings"])
+	}
+	return ss
+}
+
+func TestBuildConfig_VMess_TCPHTTP_EmptyHeaders(t *testing.T) {
+	nc := panel.NodeConfig{
+		Protocol:   "vmess",
+		ServerPort: 8283,
+		Network:    "tcp",
+		NetworkSettings: map[string]interface{}{
+			"header": tcpHTTPHeaderSettings(map[string]interface{}{}),
+		},
+	}
+	ss := tcpHTTPStreamSettings(t, nc)
+	if ss["network"] != "tcp" {
+		t.Errorf("expected network tcp, got %v", ss["network"])
+	}
+	tcpSettings, ok := ss["tcpSettings"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("TCP+HTTP node must have tcpSettings, got none (bare TCP)")
+	}
+	header, ok := tcpSettings["header"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("tcpSettings must carry header, got %v", tcpSettings)
+	}
+	if header["type"] != "http" {
+		t.Errorf("expected header type http, got %v", header["type"])
+	}
+	req, ok := header["request"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("header request missing, got %v", header["request"])
+	}
+	if req["method"] != "GET" {
+		t.Errorf("expected request method GET, got %v", req["method"])
+	}
+	path, ok := req["path"].([]interface{})
+	if !ok || len(path) != 1 || path[0] != "/" {
+		t.Errorf("expected request path [\"/\"], got %v", req["path"])
+	}
+	// Empty panel headers must not restrict Host: the request headers
+	// carry no Host entry, so the server accepts any client Host
+	// (free-flow usage). Xray's server check is path-only anyway.
+	headers, ok := req["headers"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("header request headers missing, got %v", req["headers"])
+	}
+	if _, ok := headers["Host"]; ok {
+		t.Errorf("empty headers must not set a Host entry, got %v", headers["Host"])
+	}
+}
+
+func TestBuildConfig_VLESS_TCPHTTP_WithHost(t *testing.T) {
+	nc := panel.NodeConfig{
+		Protocol:   "vless",
+		ServerPort: 801,
+		Network:    "tcp",
+		NetworkSettings: map[string]interface{}{
+			"header": tcpHTTPHeaderSettings(map[string]interface{}{
+				"Host":       "example.com",
+				"User-Agent": "Mozilla/5.0",
+			}),
+		},
+	}
+	ss := tcpHTTPStreamSettings(t, nc)
+	tcpSettings, ok := ss["tcpSettings"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("TCP+HTTP node must have tcpSettings, got none (bare TCP)")
+	}
+	header, ok := tcpSettings["header"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("tcpSettings must carry header, got %v", tcpSettings)
+	}
+	req, ok := header["request"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("header request missing, got %v", header["request"])
+	}
+	headers, ok := req["headers"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("header request headers missing, got %v", req["headers"])
+	}
+	if headers["Host"] != "example.com" {
+		t.Errorf("expected request header Host example.com, got %v", headers["Host"])
+	}
+	if headers["User-Agent"] != "Mozilla/5.0" {
+		t.Errorf("expected request header User-Agent Mozilla/5.0, got %v", headers["User-Agent"])
+	}
+}
+
+func TestBuildConfig_VMess_TCP_NoHeader(t *testing.T) {
+	nc := panel.NodeConfig{
+		Protocol:   "vmess",
+		ServerPort: 8283,
+		Network:    "tcp",
+	}
+	ss := tcpHTTPStreamSettings(t, nc)
+	if _, ok := ss["tcpSettings"]; ok {
+		t.Errorf("plain TCP node without an http header must stay bare TCP, got tcpSettings %v", ss["tcpSettings"])
+	}
+}
+
+func TestBuildConfig_VMess_TCPHTTP_HeaderTypeNone(t *testing.T) {
+	nc := panel.NodeConfig{
+		Protocol:   "vmess",
+		ServerPort: 8283,
+		Network:    "tcp",
+		NetworkSettings: map[string]interface{}{
+			"header": map[string]interface{}{"type": "none"},
+		},
+	}
+	ss := tcpHTTPStreamSettings(t, nc)
+	if _, ok := ss["tcpSettings"]; ok {
+		t.Errorf("TCP node with a non-http header must stay bare TCP, got tcpSettings %v", ss["tcpSettings"])
+	}
+}
+
+// TestBuildConfig_VMess_TCPHTTP_LoadsInXray proves the generated
+// TCP+HTTP config is accepted end-to-end by the pinned xray: the JSON
+// config loader parses tcpSettings.header into the HTTP authenticator.
+// A malformed header (wrong field names/types) fails here — not on a
+// live node.
+func TestBuildConfig_VMess_TCPHTTP_LoadsInXray(t *testing.T) {
+	nc := panel.NodeConfig{
+		Protocol:   "vmess",
+		ServerPort: 8283,
+		Network:    "tcp",
+		NetworkSettings: map[string]interface{}{
+			"header": tcpHTTPHeaderSettings(map[string]interface{}{}),
+		},
+	}
+	cfg, err := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
+	if err != nil {
+		t.Fatalf("buildConfig() error = %v", err)
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if _, err := serial.LoadJSONConfig(bytes.NewReader(data)); err != nil {
+		t.Fatalf("xray LoadJSONConfig with TCP+HTTP header: %v", err)
+	}
+}
+
 func TestBuildRouting_Default(t *testing.T) {
 	routing := buildRouting(nil, nil, nil)
 	rules := routing["rules"].([]M)

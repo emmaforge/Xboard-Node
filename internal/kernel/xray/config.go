@@ -576,6 +576,62 @@ func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel
 	return base, nil
 }
 
+// tcpHTTPHeader extracts the panel's TCP+HTTP header config for
+// xray's tcpSettings, or nil when there is none. The panel shape is
+// header: {type: "http", request: {path: ["/"], method: "GET",
+// headers: {...}, version: "1.1"}, response: {...}}, which already
+// matches xray's infra/conf shape, so it is passed through as-is
+// (request + response). A copy is returned so the caller's
+// NetworkSettings is never mutated; a headers value that is an empty
+// array (PHP's [] for an empty object) is dropped so xray's
+// map-typed headers field never sees [] where it expects {}.
+func tcpHTTPHeader(nc *model.NodeSpec) M {
+	if nc.NetworkSettings == nil {
+		return nil
+	}
+	headerVal, ok := nc.NetworkSettings["header"]
+	if !ok {
+		return nil
+	}
+	header, ok := headerVal.(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	if typ, _ := header["type"].(string); typ != "http" {
+		return nil
+	}
+	out := make(M, len(header))
+	for k, v := range header {
+		switch k {
+		case "request", "response":
+			if sec, ok := v.(map[string]interface{}); ok {
+				out[k] = tcpHTTPHeaderSection(sec)
+			} else {
+				out[k] = v
+			}
+		default:
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// tcpHTTPHeaderSection copies one header section (request/response),
+// dropping a headers value that is an empty array (PHP's [] for an
+// empty object) so xray's map-typed headers field never sees [].
+func tcpHTTPHeaderSection(in map[string]interface{}) M {
+	out := make(M, len(in))
+	for k, v := range in {
+		if k == "headers" {
+			if arr, ok := v.([]interface{}); ok && len(arr) == 0 {
+				continue
+			}
+		}
+		out[k] = v
+	}
+	return out
+}
+
 func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert) {
 	ss := M{}
 
@@ -697,7 +753,22 @@ func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert) {
 		ss["xhttpSettings"] = xhttpSettings
 
 	case "tcp":
-		// default, no extra settings
+		// TCP+HTTP camouflage: the panel sends network "tcp" with
+		// network_settings.header {type: "http", request, response}.
+		// Without tcpSettings the inbound runs bare TCP while the
+		// client sends HTTP-wrapped data, so the handshake fails.
+		// The panel header is already in xray's infra/conf shape
+		// (request: version/method/path/headers, response:
+		// version/status/reason), so it is passed through; empty
+		// arrays (PHP's [] for empty objects) are stripped the same
+		// way the xhttp branch does. Only an http header gets
+		// settings; plain TCP and any other header type stay bare
+		// TCP. Xray's server check is path-only and never validates
+		// Host, so an empty headers map keeps free-flow working:
+		// the client may send any Host domain.
+		if header := tcpHTTPHeader(nc); header != nil {
+			ss["tcpSettings"] = M{"header": header}
+		}
 	}
 
 	// TLS

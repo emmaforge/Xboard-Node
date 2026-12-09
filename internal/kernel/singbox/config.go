@@ -1122,8 +1122,138 @@ func wsHeadersWithHost(headersVal interface{}, hasHeaders bool, hostVal interfac
 	}
 }
 
+// tcpHTTPTransport builds a sing-box "http" transport from the panel's
+// TCP+HTTP header config, or nil when there is none. The panel shape is
+// header: {type: "http", request: {path: ["/"], method: "GET",
+// headers: {...}, version: "1.1"}, response: {...}}.
+//
+//   - path is the first entry of the request.path array (the panel
+//     shape); method passes through verbatim.
+//   - host comes from request.headers["Host"] (case-insensitive), or
+//     the top-level network_settings["host"] as a fallback. When
+//     neither is set — the panel's headers are {} — the host key is
+//     omitted entirely, so sing-box accepts any client Host (its
+//     v2rayhttp server only rejects a Host when its host list is
+//     non-empty and does not contain it). That is what keeps free-flow
+//     usage working: the client may send any Host domain and the
+//     server accepts it.
+//   - the remaining request headers pass through (they become the
+//     server's response headers; sing-box never validates them on
+//     requests); Host is not left in them.
+//   - the response block has no sing-box equivalent and is ignored.
+func tcpHTTPTransport(nc *model.NodeSpec) M {
+	if nc.NetworkSettings == nil {
+		return nil
+	}
+	headerVal, ok := nc.NetworkSettings["header"]
+	if !ok {
+		return nil
+	}
+	header, ok := headerVal.(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	if typ, _ := header["type"].(string); typ != "http" {
+		return nil
+	}
+	reqVal, ok := header["request"]
+	if !ok {
+		return nil
+	}
+	req, ok := reqVal.(map[string]interface{})
+	if !ok {
+		return nil
+	}
+
+	transport := M{"type": "http"}
+
+	// path: first entry of the request.path array (panel shape), or a
+	// plain string if a panel ever sends one.
+	if v, ok := req["path"]; ok {
+		switch p := v.(type) {
+		case string:
+			if p != "" {
+				transport["path"] = p
+			}
+		case []interface{}:
+			for _, item := range p {
+				if s, ok := item.(string); ok && s != "" {
+					transport["path"] = s
+					break
+				}
+			}
+		}
+	}
+	if v, ok := req["method"].(string); ok && v != "" {
+		transport["method"] = v
+	}
+
+	// headers: the request headers map, minus Host (Host is promoted
+	// to the transport host field below).
+	var headers map[string]interface{}
+	if v, ok := req["headers"]; ok {
+		if h, ok := v.(map[string]interface{}); ok {
+			headers = h
+		}
+	}
+	var hostVal interface{}
+	var hasHost bool
+	if headers != nil {
+		for k, v := range headers {
+			if strings.EqualFold(k, "Host") {
+				hostVal, hasHost = v, true
+			}
+		}
+	}
+	if !hasHost {
+		if v, ok := nc.NetworkSettings["host"]; ok {
+			hostVal, hasHost = v, true
+		}
+	}
+	if hasHost {
+		switch h := hostVal.(type) {
+		case string:
+			if h != "" {
+				transport["host"] = h
+			}
+		case []interface{}:
+			hosts := make([]string, 0, len(h))
+			for _, item := range h {
+				if s, ok := item.(string); ok && s != "" {
+					hosts = append(hosts, s)
+				}
+			}
+			if len(hosts) > 0 {
+				transport["host"] = hosts
+			}
+		}
+	}
+	if headers != nil {
+		rest := make(M, len(headers))
+		for k, v := range headers {
+			if strings.EqualFold(k, "Host") {
+				continue
+			}
+			rest[k] = v
+		}
+		if len(rest) > 0 {
+			transport["headers"] = rest
+		}
+	}
+	return transport
+}
+
 func applyTransport(base M, nc *model.NodeSpec) {
 	if nc.Network == "" || nc.Network == "tcp" {
+		// TCP+HTTP camouflage: the panel sends network "tcp" with
+		// network_settings.header {type: "http", request, response}.
+		// Without a transport the inbound runs bare TCP while the
+		// client sends HTTP-wrapped data, so the handshake fails.
+		// Only an http header gets a transport; plain TCP and any
+		// other header type stay bare TCP as before.
+		if httpTransport := tcpHTTPTransport(nc); httpTransport != nil {
+			base["transport"] = httpTransport
+		}
 		return
 	}
 
