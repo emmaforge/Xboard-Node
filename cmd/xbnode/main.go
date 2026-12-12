@@ -94,6 +94,10 @@ type fileNodeConfig struct {
 	PullInterval         int `yaml:"pull_interval,omitempty"`
 	TrackInterval        int `yaml:"track_interval,omitempty"`
 	DeviceReportInterval int `yaml:"device_report_interval,omitempty"`
+	// DisableAdaptiveReport must be listed here or writeRootConfig
+	// drops it on every rewrite, silently re-enabling adaptive
+	// reporting the operator turned off.
+	DisableAdaptiveReport bool `yaml:"disable_adaptive_report,omitempty"`
 }
 
 type fileKernelConfig struct {
@@ -1118,12 +1122,13 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 			BlockAbuse:      p.Kernel.BlockAbuse,
 		}
 	}
-	if p.Node.PushInterval != 0 || p.Node.PullInterval != 0 || p.Node.TrackInterval != 0 || p.Node.DeviceReportInterval != 0 {
+	if p.Node.PushInterval != 0 || p.Node.PullInterval != 0 || p.Node.TrackInterval != 0 || p.Node.DeviceReportInterval != 0 || p.Node.DisableAdaptiveReport {
 		out.Node = &fileNodeConfig{
-			PushInterval:         p.Node.PushInterval,
-			PullInterval:         p.Node.PullInterval,
-			TrackInterval:        p.Node.TrackInterval,
-			DeviceReportInterval: p.Node.DeviceReportInterval,
+			PushInterval:          p.Node.PushInterval,
+			PullInterval:          p.Node.PullInterval,
+			TrackInterval:         p.Node.TrackInterval,
+			DeviceReportInterval:  p.Node.DeviceReportInterval,
+			DisableAdaptiveReport: p.Node.DisableAdaptiveReport,
 		}
 	}
 	if p.Runtime.GoMemLimit != "" || p.Runtime.GoGCPercent != 0 {
@@ -1170,12 +1175,13 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 			},
 			HealthPort: inst.HealthPort,
 		}
-		if !inst.IsMachineMode() && (inst.Node.PushInterval != 0 || inst.Node.PullInterval != 0 || inst.Node.TrackInterval != 0 || inst.Node.DeviceReportInterval != 0) {
+		if !inst.IsMachineMode() && (inst.Node.PushInterval != 0 || inst.Node.PullInterval != 0 || inst.Node.TrackInterval != 0 || inst.Node.DeviceReportInterval != 0 || inst.Node.DisableAdaptiveReport) {
 			fi.Node = &fileNodeConfig{
-				PushInterval:         inst.Node.PushInterval,
-				PullInterval:         inst.Node.PullInterval,
-				TrackInterval:        inst.Node.TrackInterval,
-				DeviceReportInterval: inst.Node.DeviceReportInterval,
+				PushInterval:          inst.Node.PushInterval,
+				PullInterval:          inst.Node.PullInterval,
+				TrackInterval:         inst.Node.TrackInterval,
+				DeviceReportInterval:  inst.Node.DeviceReportInterval,
+				DisableAdaptiveReport: inst.Node.DisableAdaptiveReport,
 			}
 		}
 		if inst.Runtime.GoMemLimit != "" || inst.Runtime.GoGCPercent != 0 {

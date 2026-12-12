@@ -3,6 +3,8 @@ package panel
 import (
 	"encoding/json"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 )
 
@@ -71,8 +73,8 @@ type MachineNode struct {
 
 // MachineNodesResponse is the response from GET /api/v2/server/machine/nodes.
 type MachineNodesResponse struct {
-	Nodes      []MachineNode      `json:"nodes"`
-	BaseConfig MachineBaseConfig  `json:"base_config"`
+	Nodes      []MachineNode     `json:"nodes"`
+	BaseConfig MachineBaseConfig `json:"base_config"`
 }
 
 // MachineBaseConfig holds polling intervals for machine mode.
@@ -257,6 +259,134 @@ type User struct {
 	UUID        string `json:"uuid"`
 	SpeedLimit  int    `json:"speed_limit"`  // Mbps, 0 = unlimited
 	DeviceLimit int    `json:"device_limit"` // max devices, 0 = unlimited
+
+	// Near-quota hint fields (adaptive traffic reporting). They are
+	// deliberately typed interface{} so that ANY JSON value the panel
+	// sends — bool, number, string, or outright garbage — decodes
+	// without error on both user-sync paths (REST encoding/json and
+	// WS mapstructure weak decoding, where a malformed typed field
+	// would drop the whole sync.users event and with it every user
+	// removal in it). NearQuotaHint resolves them defensively; an
+	// absent or unparseable hint means "not near quota", i.e. the
+	// pre-existing fixed report interval. Old panels that never send
+	// these fields are unaffected, and unknown fields are ignored as
+	// before.
+	NearQuotaRaw             interface{} `json:"near_quota,omitempty"`
+	RemainingBytesRaw        interface{} `json:"remaining_bytes,omitempty"`
+	TotalBytesRaw            interface{} `json:"total_bytes,omitempty"`
+	QuotaRemainingBytesRaw   interface{} `json:"quota_remaining_bytes,omitempty"`
+	QuotaTotalBytesRaw       interface{} `json:"quota_total_bytes,omitempty"`
+	TransferEnableRaw        interface{} `json:"transfer_enable,omitempty"`
+	RemainingPercentRaw      interface{} `json:"remaining_percent,omitempty"`
+	QuotaRemainingPercentRaw interface{} `json:"quota_remaining_percent,omitempty"`
+}
+
+// NearQuotaHint reports whether the panel hinted that this user is
+// near their traffic quota (<5% remaining), so the node should
+// report traffic more frequently and the panel can cut the user off
+// sooner after exhaustion. It never fails: unparseable hints are
+// ignored and the next hint form is tried.
+//
+// Precedence: an explicit near_quota (bool, 0/1, or a boolean
+// string) wins as the panel's own decision; then
+// remaining_percent / quota_remaining_percent (percent units, so
+// 3 means 3%); then a remaining/total byte pair
+// (remaining_bytes with total_bytes, quota_remaining_bytes with
+// quota_total_bytes, or remaining_bytes with transfer_enable).
+// A remaining-bytes value without a total cannot be judged against
+// 5% and is ignored. A total of 0 means unlimited quota in Xboard
+// semantics and is never near quota. A negative remaining value
+// (already over quota but still listed) counts as near, so cutoff
+// reporting stays fast until the panel removes the user.
+func (u User) NearQuotaHint() bool {
+	if v, ok := parseHintBool(u.NearQuotaRaw); ok {
+		return v
+	}
+	for _, raw := range []interface{}{u.RemainingPercentRaw, u.QuotaRemainingPercentRaw} {
+		if p, ok := parseHintNumber(raw); ok {
+			return p < 5
+		}
+	}
+	pairs := [][2]interface{}{
+		{u.RemainingBytesRaw, u.TotalBytesRaw},
+		{u.QuotaRemainingBytesRaw, u.QuotaTotalBytesRaw},
+		{u.RemainingBytesRaw, u.TransferEnableRaw},
+		{u.QuotaRemainingBytesRaw, u.TransferEnableRaw},
+	}
+	for _, pair := range pairs {
+		remaining, okR := parseHintNumber(pair[0])
+		total, okT := parseHintNumber(pair[1])
+		if !okR || !okT || total <= 0 {
+			continue
+		}
+		// remaining < 5% of total. remaining <= 0 (exhausted or
+		// over quota) is included by the same comparison.
+		return remaining*20 < total
+	}
+	return false
+}
+
+// parseHintBool accepts booleans, numbers (non-zero is true) and
+// common boolean strings. Anything else is "not parseable".
+func parseHintBool(raw interface{}) (bool, bool) {
+	switch v := raw.(type) {
+	case nil:
+		return false, false
+	case bool:
+		return v, true
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "true", "1", "yes", "on", "t", "y":
+			return true, true
+		case "false", "0", "no", "off", "f", "n":
+			return false, true
+		}
+		return false, false
+	default:
+		if n, ok := parseHintNumber(raw); ok {
+			return n != 0, true
+		}
+		return false, false
+	}
+}
+
+// parseHintNumber accepts JSON numbers, Go numeric types and numeric
+// strings. NaN/Inf (only reachable via strings) are rejected so a
+// garbage hint can never steer the comparison.
+func parseHintNumber(raw interface{}) (float64, bool) {
+	var n float64
+	switch v := raw.(type) {
+	case nil:
+		return 0, false
+	case float64:
+		n = v
+	case float32:
+		n = float64(v)
+	case int:
+		n = float64(v)
+	case int64:
+		n = float64(v)
+	case uint64:
+		n = float64(v)
+	case json.Number:
+		f, err := v.Float64()
+		if err != nil {
+			return 0, false
+		}
+		n = f
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil {
+			return 0, false
+		}
+		n = f
+	default:
+		return 0, false
+	}
+	if math.IsNaN(n) || math.IsInf(n, 0) {
+		return 0, false
+	}
+	return n, true
 }
 
 type UsersResponse struct {

@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -88,6 +87,18 @@ type Service struct {
 
 	pushInterval int // seconds
 	pullInterval int // seconds
+
+	// Near-quota adaptive reporting state. nearQuotaUsers holds the
+	// IDs of users carrying the panel's near-quota hint; it is
+	// main-loop goroutine only (every user-state landing path runs
+	// there). anyNearQuota/nearQuotaCount mirror it for readers off
+	// the main loop (buildMetrics via the WS ping goroutine) and for
+	// the report-interval decision. While any user is near quota
+	// (and adaptive reporting is not disabled in config) the report
+	// timer runs at fastReportInterval instead of pushInterval.
+	nearQuotaUsers map[int]bool
+	anyNearQuota   atomic.Bool
+	nearQuotaCount atomic.Int64
 
 	lastUserHash   string     // hash of user list for change detection
 	lastConfigHash string     // hash of full config for change detection
@@ -270,11 +281,23 @@ func (s *Service) Run(ctx context.Context) error {
 
 	// Set up tickers
 	trackTicker := time.NewTicker(time.Duration(s.cfg.Node.TrackInterval) * time.Second)
-	pushInterval := time.Duration(math.Max(float64(s.pushInterval), 5)) * time.Second
 	pullInterval := time.Duration(s.pullInterval) * time.Second
-	reportTicker := time.NewTicker(pushInterval)
 	pullTicker := time.NewTicker(pullInterval)
 	deviceReportTicker := time.NewTicker(time.Duration(s.cfg.Node.DeviceReportInterval) * time.Second)
+
+	// Traffic reporting runs on a timer, not a fixed ticker, so the
+	// cadence can adapt: normally the push interval, but
+	// fastReportInterval while any user carries the panel's
+	// near-quota hint (see desiredReportInterval). Only the cadence
+	// changes — pushReportAsync, tracker delta flush/restore and
+	// report_id dedup are exactly the pre-existing path, so interval
+	// switches cannot double-count or lose traffic. The initial
+	// user set is already loaded, so a node starting with a
+	// near-quota user reports fast from the first cycle.
+	reportInterval := s.desiredReportInterval()
+	lastReportAt := time.Now()
+	var lastIntervalLog time.Time
+	reportTimer := time.NewTimer(reportInterval)
 
 	// WS discovery: when in REST-only mode, periodically re-handshake to check
 	// if WS has been enabled. When WS is disconnected for too long, re-check
@@ -282,7 +305,7 @@ func (s *Service) Run(ctx context.Context) error {
 	wsDiscoveryTicker := time.NewTicker(time.Duration(s.cfg.WS.DiscoveryInterval) * time.Second)
 
 	defer trackTicker.Stop()
-	defer reportTicker.Stop()
+	defer reportTimer.Stop()
 	defer pullTicker.Stop()
 	defer deviceReportTicker.Stop()
 	defer wsDiscoveryTicker.Stop()
@@ -298,8 +321,10 @@ func (s *Service) Run(ctx context.Context) error {
 		case <-trackTicker.C:
 			s.trackAndEnforce(ctx)
 
-		case <-reportTicker.C:
+		case <-reportTimer.C:
+			lastReportAt = time.Now()
 			s.pushReportAsync()
+			reportTimer.Reset(reportInterval)
 
 		case <-deviceReportTicker.C:
 			s.reportDevices()
@@ -307,11 +332,10 @@ func (s *Service) Run(ctx context.Context) error {
 		case <-pullTicker.C:
 			// When WebSocket is connected, skip REST polling entirely.
 			// Config/user updates arrive via WS push.
-			if s.wsClient != nil && s.wsClient.IsConnected() {
-				continue
+			if s.wsClient == nil || !s.wsClient.IsConnected() {
+				nlog.Core().Debug("polling from API (ws not connected)")
+				s.pullViaAPIAsync(ctx)
 			}
-			nlog.Core().Debug("polling from API (ws not connected)")
-			s.pullViaAPIAsync(ctx)
 
 		case result := <-s.pullResults:
 			s.applyPullResult(ctx, result)
@@ -327,6 +351,31 @@ func (s *Service) Run(ctx context.Context) error {
 
 		case event := <-s.wsEvents:
 			s.handleWSEvent(ctx, event)
+		}
+
+		// Reconcile the report cadence after every event: hint state
+		// only changes on this goroutine (user sync landings), so
+		// checking here catches every transition without another
+		// goroutine or timer. The next deadline is anchored at the
+		// last report attempt (lastReportAt + new interval), so
+		// entering fast mode late in a base cycle reports almost
+		// immediately instead of waiting a further fast interval,
+		// while hint flapping can never make two reports closer
+		// than the fast interval: every deadline is at least
+		// lastReportAt+fastReportInterval in fast mode, and a
+		// deadline already in the past fires once, immediately.
+		if desired := s.desiredReportInterval(); desired != reportInterval {
+			reportInterval = desired
+			reportTimer.Reset(reportDelay(lastReportAt, reportInterval, time.Now()))
+			// Throttle the transition log: a flapping hint must not
+			// turn into a log flood (report cadence itself is
+			// already floored by fastReportInterval).
+			if time.Since(lastIntervalLog) >= time.Minute {
+				lastIntervalLog = time.Now()
+				nlog.Core().Info("adaptive traffic report interval changed",
+					"interval", reportInterval.String(),
+					"near_quota_users", s.nearQuotaCount.Load())
+			}
 		}
 	}
 }
@@ -713,6 +762,11 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		}
 		newHash := computeUserHash(event.Users)
 		if newHash == s.lastUserHash {
+			// Identity unchanged, but near-quota hints may have
+			// flipped (they are excluded from the hash on purpose,
+			// so a flip never churns the kernel). Apply them so
+			// the report cadence still adapts.
+			s.patchNearQuotaHints(event.Users)
 			return
 		}
 		s.stateEpoch++
@@ -875,7 +929,12 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	if result.users != nil {
 		usersChanged := result.userHash != s.lastUserHash
 
-		if usersChanged && !configChanged {
+		if !usersChanged {
+			// Hint-only flip on an unchanged user set: apply the
+			// hints (see patchNearQuotaHints). A changed set goes
+			// through prepareUserState below, which refreshes them.
+			s.patchNearQuotaHints(result.users)
+		} else if !configChanged {
 			s.applyUserUpdate(ctx, result.users, result.userHash)
 		} else if usersChanged {
 			s.updateUserState(result.users)
@@ -938,6 +997,7 @@ func (s *Service) prepareUserState(users []model.UserSpec) (prevUsers []model.Us
 	s.lastUsers = append([]model.UserSpec(nil), users...)
 	s.metricsMu.Unlock()
 	s.lastUserHash = computeUserHash(users)
+	s.refreshNearQuota(users)
 	return prevUsers, prevHash
 }
 
@@ -951,6 +1011,7 @@ func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
 	s.lastUsers = append([]model.UserSpec(nil), users...)
 	s.metricsMu.Unlock()
 	s.lastUserHash = hash
+	s.refreshNearQuota(users)
 }
 
 // startKernel starts (or restarts) the kernel with the given config/users and
@@ -1507,6 +1568,108 @@ func (s *Service) trackAndEnforce(ctx context.Context) {
 	}
 }
 
+// fastReportInterval is the traffic-report cadence while any user
+// on the node is near quota. It is a fixed floor as well as the
+// fast cadence: adaptive reporting never reports more often than
+// this, so a panel hinting every user near quota (or flapping the
+// hint) caps at one report per fastReportInterval per node — the
+// same order as a push_interval=10 configuration, which the node
+// already supports. The pre-existing single-flight push and
+// failure backoff in pushReportAsync apply unchanged on top.
+const fastReportInterval = 10 * time.Second
+
+// baseReportInterval is the normal (non-adaptive) report cadence:
+// the push interval with the historical 5s floor.
+func (s *Service) baseReportInterval() time.Duration {
+	if s.pushInterval < 5 {
+		return 5 * time.Second
+	}
+	return time.Duration(s.pushInterval) * time.Second
+}
+
+// adaptiveReportEnabled reports whether near-quota adaptive
+// reporting is allowed by config (default enabled; see
+// config.NodeConfig.DisableAdaptiveReport).
+func (s *Service) adaptiveReportEnabled() bool {
+	return s.cfg == nil || !s.cfg.Node.DisableAdaptiveReport
+}
+
+// desiredReportInterval selects the current report cadence: the
+// fast interval while adaptive reporting is enabled, at least one
+// user is near quota, and the base interval is slower than the fast
+// interval (a base already at or below 10s is never slowed down).
+// In every other case — no hint, hint absent/unparseable (resolved
+// to not-near at parse time), or the feature disabled — it is
+// exactly the pre-existing fixed push interval.
+func (s *Service) desiredReportInterval() time.Duration {
+	base := s.baseReportInterval()
+	if base <= fastReportInterval || !s.adaptiveReportEnabled() || !s.anyNearQuota.Load() {
+		return base
+	}
+	return fastReportInterval
+}
+
+// reportDelay is the wait until the next report after an interval
+// switch: anchored at the last report attempt, so the next report
+// lands at lastReportAt+interval, or immediately if that deadline
+// already passed (entering fast mode late in a base cycle). The
+// resulting fire time is never earlier than lastReportAt+interval,
+// which is what bounds report frequency under hint flapping.
+func reportDelay(lastReportAt time.Time, interval time.Duration, now time.Time) time.Duration {
+	delay := lastReportAt.Add(interval).Sub(now)
+	if delay < 0 {
+		return 0
+	}
+	return delay
+}
+
+// refreshNearQuota recomputes the near-quota set from a full user
+// set that has just landed as service state. Main-loop goroutine
+// only. Called from prepareUserState/restoreUserState so the hint
+// state always matches lastUsers, including rollbacks.
+func (s *Service) refreshNearQuota(users []model.UserSpec) {
+	if s.nearQuotaUsers == nil {
+		s.nearQuotaUsers = make(map[int]bool)
+	} else {
+		clear(s.nearQuotaUsers)
+	}
+	for _, u := range users {
+		if u.NearQuota {
+			s.nearQuotaUsers[u.ID] = true
+		}
+	}
+	s.nearQuotaCount.Store(int64(len(s.nearQuotaUsers)))
+	s.anyNearQuota.Store(len(s.nearQuotaUsers) > 0)
+}
+
+// patchNearQuotaHints applies hint-only changes from a full user
+// sync whose identity hash matched the current set (so the sync is
+// otherwise a no-op and never reaches prepareUserState). Without
+// this, a panel flipping near_quota on an otherwise unchanged user
+// list would be swallowed by the hash gate and fast reporting would
+// never engage — or never disengage. lastUsers entries are patched
+// too, so a later delta merge built from lastUsers cannot resurrect
+// a stale hint. Main-loop goroutine only.
+func (s *Service) patchNearQuotaHints(users []model.UserSpec) {
+	hints := make(map[int]bool, len(users))
+	for _, u := range users {
+		hints[u.ID] = u.NearQuota
+	}
+	// Copy-on-write: the previous lastUsers backing array may be
+	// retained by the kernel or appliedState, and mutating its
+	// elements would race kernel goroutines reading user fields.
+	s.metricsMu.Lock()
+	current := append([]model.UserSpec(nil), s.lastUsers...)
+	for i := range current {
+		if hint, ok := hints[current[i].ID]; ok {
+			current[i].NearQuota = hint
+		}
+	}
+	s.lastUsers = current
+	s.metricsMu.Unlock()
+	s.refreshNearQuota(current)
+}
+
 // newReportID returns a random UUID (v4) identifying one flushed batch
 // of traffic deltas.
 func newReportID() string {
@@ -1699,6 +1862,15 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 		"connected": wsConnected,
 	}
 
+	// Adaptive near-quota reporting state (atomics only: buildMetrics
+	// also runs on the WS ping goroutine).
+	m["adaptive_report"] = map[string]interface{}{
+		"enabled":          s.adaptiveReportEnabled(),
+		"fast":             s.desiredReportInterval() < s.baseReportInterval(),
+		"near_quota_users": s.nearQuotaCount.Load(),
+		"interval_sec":     int(s.desiredReportInterval() / time.Second),
+	}
+
 	// Limiter metrics.
 	lm := s.limiter.SnapshotMetrics()
 	m["limits"] = map[string]interface{}{
@@ -1726,6 +1898,10 @@ func computeConfigHash(cfg *model.NodeSpec) string {
 
 // computeUserHash returns a deterministic hash of the user list for change detection.
 // Uses direct byte encoding instead of binary.Write to avoid reflection overhead.
+// NearQuota is deliberately excluded: it is reporting metadata, and
+// including it would make every hint flip look like a user change
+// and churn the kernel. Hint-only flips are applied separately via
+// patchNearQuotaHints at the hash-equal call sites.
 func computeUserHash(users []model.UserSpec) string {
 	sorted := make([]model.UserSpec, len(users))
 	copy(sorted, users)

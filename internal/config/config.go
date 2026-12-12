@@ -106,6 +106,17 @@ type NodeConfig struct {
 	PullInterval         int `yaml:"pull_interval"`
 	TrackInterval        int `yaml:"track_interval"`         // sec, default 10
 	DeviceReportInterval int `yaml:"device_report_interval"` // sec, default 30
+
+	// DisableAdaptiveReport turns off near-quota adaptive traffic
+	// reporting. By default (false) the node reports traffic every
+	// 10s instead of the normal push interval while any user on the
+	// node carries the panel's near-quota hint (<5% quota
+	// remaining), so the panel learns about quota exhaustion and
+	// removes the user sooner. Counting is identical either way;
+	// only the report cadence changes. Set true to always use the
+	// fixed push interval. Panels that never send the hint are
+	// unaffected regardless of this setting.
+	DisableAdaptiveReport bool `yaml:"disable_adaptive_report"`
 }
 
 // WSConfig holds WebSocket client tuning options.
@@ -548,6 +559,9 @@ func (c *Config) inheritFrom(parent *Config) {
 	}
 	if c.Node.DeviceReportInterval == 0 {
 		c.Node.DeviceReportInterval = parent.Node.DeviceReportInterval
+	}
+	if !c.Node.DisableAdaptiveReport && parent.Node.DisableAdaptiveReport {
+		c.Node.DisableAdaptiveReport = parent.Node.DisableAdaptiveReport
 	}
 	// WS
 	if c.WS.StatusInterval == 0 {

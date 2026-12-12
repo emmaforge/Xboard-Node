@@ -82,6 +82,13 @@ type UserSpec struct {
 	UUID        string
 	SpeedLimit  int
 	DeviceLimit int
+	// NearQuota is the panel's near-quota hint (<5% of traffic quota
+	// remaining), used only to adapt the traffic-report interval so
+	// an exhausted user is cut off sooner. It is reporting metadata,
+	// not kernel state: it is deliberately excluded from the user
+	// hash and kernel user diffs, so a hint-only flip never churns
+	// the kernel, limiter, or connections.
+	NearQuota bool
 }
 
 func (n *NodeSpec) GetProxyProtocol() bool {

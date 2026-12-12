@@ -949,3 +949,22 @@ kernel:
 		t.Errorf("Load with empty node_type should succeed: %v", err)
 	}
 }
+
+func TestLoadRoot_DisableAdaptiveReportInherits(t *testing.T) {
+	path := writeTemp(t, `
+node:
+  disable_adaptive_report: true
+instances:
+  - panel:
+      url: "https://panel.example.com"
+      token: "tok1"
+      node_id: 1
+`)
+	root, err := LoadRoot(path)
+	if err != nil {
+		t.Fatalf("LoadRoot: %v", err)
+	}
+	if len(root.Instances) != 1 || !root.Instances[0].Node.DisableAdaptiveReport {
+		t.Fatalf("disable_adaptive_report not inherited: %+v", root.Instances)
+	}
+}

@@ -347,3 +347,31 @@ func TestRunConfigInitFlagErrors(t *testing.T) {
 		t.Fatalf("unknown flag should error, got %v", err)
 	}
 }
+
+// writeRootConfig must carry node.disable_adaptive_report at both
+// the top level and per instance, or a menu rewrite silently
+// re-enables adaptive reporting the operator turned off.
+func TestWriteRootConfigPreservesDisableAdaptiveReport(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yml")
+	root := &config.RootConfig{
+		Config: config.Config{
+			Node: config.NodeConfig{DisableAdaptiveReport: true},
+		},
+		Instances: []config.Config{{
+			Panel:  config.PanelConfig{URL: "https://panel.example.com", NodeID: 7},
+			Kernel: config.KernelConfig{Type: "singbox", ConfigDir: filepath.Join(dir, "instances", "x")},
+			Node:   config.NodeConfig{DisableAdaptiveReport: true},
+		}},
+	}
+	if err := writeRootConfig(path, root); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(data), "disable_adaptive_report: true"); got != 2 {
+		t.Fatalf("disable_adaptive_report written %d times, want 2 (top-level + instance):\n%s", got, data)
+	}
+}
