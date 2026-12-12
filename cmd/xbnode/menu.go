@@ -829,6 +829,52 @@ func promptKernel(in *bufio.Reader, out io.Writer) (string, error) {
 	}
 }
 
+// instanceDisplayID 返回实例对外使用的 ID（自动 ID 优先）。
+func instanceDisplayID(inst config.Config) string {
+	id, _ := inst.AutoInstanceID()
+	if id == "" {
+		id = inst.InstanceID
+	}
+	return id
+}
+
+// promptInstanceSelection 列出全部实例并带编号，让用户输入编号选择
+// （也兼容直接粘贴实例 ID）；只有一个实例时回车默认选它。
+// describe 给出每行编号之后的内容。
+func promptInstanceSelection(in *bufio.Reader, out io.Writer, instances []config.Config, describe func(config.Config) string) (string, error) {
+	fmt.Fprintln(out, "当前实例：")
+	for i, inst := range instances {
+		fmt.Fprintf(out, "  %d. %s\n", i+1, describe(inst))
+	}
+	for {
+		if len(instances) == 1 {
+			fmt.Fprintf(out, "请输入实例编号 [1]（直接回车使用默认）：")
+		} else {
+			fmt.Fprintf(out, "请输入实例编号 [1-%d]：", len(instances))
+		}
+		v, err := readLine(in)
+		if err != nil {
+			return "", err
+		}
+		if v == "" && len(instances) == 1 {
+			return instanceDisplayID(instances[0]), nil
+		}
+		if n, err := strconv.Atoi(v); err == nil {
+			if n >= 1 && n <= len(instances) {
+				return instanceDisplayID(instances[n-1]), nil
+			}
+			fmt.Fprintf(out, "编号超出范围，请输入 1-%d。\n", len(instances))
+			continue
+		}
+		for _, inst := range instances {
+			if v == inst.InstanceID || v == instanceDisplayID(inst) {
+				return v, nil
+			}
+		}
+		fmt.Fprintln(out, "输入无效，请输入列表中的编号。")
+	}
+}
+
 // promptPanelAndToken 收集面板地址和密钥；密钥只校验非空，
 // 从不在任何输出里回显原文。tokenLabel 区分密钥种类：节点绑定用
 // “节点密钥”，机器绑定用“机器密钥”，避免与面板通信密钥混淆。
@@ -927,25 +973,10 @@ func menuSwitchKernel(in *bufio.Reader, out io.Writer) error {
 	if len(instances) == 0 {
 		return errors.New("尚未配置任何实例，请先用菜单 1/2 绑定节点或机器")
 	}
-	fmt.Fprintln(out, "当前实例：")
-	for _, inst := range instances {
-		id, _ := inst.AutoInstanceID()
-		if id == "" {
-			id = inst.InstanceID
-		}
-		fmt.Fprintf(out, "  实例：%s  模式：%s  面板：%s  当前内核：%s\n",
-			id, instanceMode(inst), inst.Panel.URL, inst.Kernel.Type)
-	}
-	var instanceID string
-	if len(instances) == 1 {
-		id, _ := instances[0].AutoInstanceID()
-		if id == "" {
-			id = instances[0].InstanceID
-		}
-		instanceID, err = promptString(in, out, "请输入实例 ID", false, id, nil)
-	} else {
-		instanceID, err = promptString(in, out, "请输入要切换的实例 ID", true, "", nil)
-	}
+	instanceID, err := promptInstanceSelection(in, out, instances, func(inst config.Config) string {
+		return fmt.Sprintf("实例：%s  模式：%s  面板：%s  当前内核：%s",
+			instanceDisplayID(inst), instanceMode(inst), inst.Panel.URL, inst.Kernel.Type)
+	})
 	if err != nil {
 		return err
 	}
@@ -985,36 +1016,18 @@ func menuToggleBlockAds(in *bufio.Reader, out io.Writer) error {
 	if len(instances) == 0 {
 		return errors.New("尚未配置任何实例，请先用菜单 1/2 绑定节点或机器")
 	}
-	fmt.Fprintln(out, "当前实例：")
-	for _, inst := range instances {
-		id, _ := inst.AutoInstanceID()
-		if id == "" {
-			id = inst.InstanceID
-		}
+	instanceID, err := promptInstanceSelection(in, out, instances, func(inst config.Config) string {
 		state := "关闭"
 		if inst.Kernel.BlockAds {
 			state = "开启"
 		}
-		fmt.Fprintf(out, "  实例：%s  模式：%s  面板：%s  去广告：%s\n",
-			id, instanceMode(inst), inst.Panel.URL, state)
-	}
-	var instanceID string
+		return fmt.Sprintf("实例：%s  模式：%s  面板：%s  去广告：%s",
+			instanceDisplayID(inst), instanceMode(inst), inst.Panel.URL, state)
+	})
 	var current bool
-	if len(instances) == 1 {
-		id, _ := instances[0].AutoInstanceID()
-		if id == "" {
-			id = instances[0].InstanceID
-		}
-		instanceID, err = promptString(in, out, "请输入实例 ID", false, id, nil)
-		current = instances[0].Kernel.BlockAds
-	} else {
-		instanceID, err = promptString(in, out, "请输入要切换的实例 ID", true, "", nil)
-		if err != nil {
-			return err
-		}
+	if err == nil {
 		for _, inst := range instances {
-			autoID, _ := inst.AutoInstanceID()
-			if inst.InstanceID == instanceID || autoID == instanceID {
+			if inst.InstanceID == instanceID || instanceDisplayID(inst) == instanceID {
 				current = inst.Kernel.BlockAds
 				break
 			}
@@ -1323,25 +1336,15 @@ func menuUpdateAds(in *bufio.Reader, out io.Writer) error {
 		fmt.Fprintln(out, "没有已开启去广告的实例，先用第 16 项打开去广告开关。")
 		return nil
 	}
+	onValues := make([]config.Config, 0, len(on))
 	for _, inst := range on {
-		id, _ := inst.AutoInstanceID()
-		if id == "" {
-			id = inst.InstanceID
-		}
-		fmt.Fprintf(out, "  %s（%s）\n", id, instanceMode(*inst))
+		onValues = append(onValues, *inst)
 	}
-	var instanceID string
-	if len(on) == 1 {
-		id, _ := on[0].AutoInstanceID()
-		if id == "" {
-			id = on[0].InstanceID
-		}
-		instanceID = id
-	} else {
-		instanceID, err = promptString(in, out, "请输入要更新的实例 ID", true, "", nil)
-		if err != nil {
-			return err
-		}
+	instanceID, err := promptInstanceSelection(in, out, onValues, func(inst config.Config) string {
+		return fmt.Sprintf("%s（%s）", instanceDisplayID(inst), instanceMode(inst))
+	})
+	if err != nil {
+		return err
 	}
 	ok, err := confirm(in, out, fmt.Sprintf("确认更新实例 %s 的广告规则吗？规则有变化时服务会自动重启", instanceID))
 	if err != nil {
@@ -1391,25 +1394,10 @@ func menuBlockRules(in *bufio.Reader, out io.Writer) error {
 	if len(instances) == 0 {
 		return errors.New("尚未配置任何实例，请先用菜单 1/2 绑定节点或机器")
 	}
-	fmt.Fprintln(out, "当前实例：")
-	for _, inst := range instances {
-		id, _ := inst.AutoInstanceID()
-		if id == "" {
-			id = inst.InstanceID
-		}
-		fmt.Fprintf(out, "  实例：%s  模式：%s  面板：%s\n",
-			id, instanceMode(inst), inst.Panel.URL)
-	}
-	var instanceID string
-	if len(instances) == 1 {
-		id, _ := instances[0].AutoInstanceID()
-		if id == "" {
-			id = instances[0].InstanceID
-		}
-		instanceID, err = promptString(in, out, "请输入实例 ID", false, id, nil)
-	} else {
-		instanceID, err = promptString(in, out, "请输入要设置的实例 ID", true, "", nil)
-	}
+	instanceID, err := promptInstanceSelection(in, out, instances, func(inst config.Config) string {
+		return fmt.Sprintf("实例：%s  模式：%s  面板：%s",
+			instanceDisplayID(inst), instanceMode(inst), inst.Panel.URL)
+	})
 	if err != nil {
 		return err
 	}
