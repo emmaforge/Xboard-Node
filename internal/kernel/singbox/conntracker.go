@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"net"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -405,84 +404,50 @@ func (t *ConnTracker) RoutedPacketConnection(
 
 // checkDeviceGate rejects connections exceeding device limit.
 // Strategy: merge local + global state when fresh; local-only when stale.
+// Admission uses dual-stack pairing (kernel.DualStackAdmits): a new
+// address is admitted iff the paired device count with it stays within
+// the limit, so one device's v4+v6 pair counts once — the same rule
+// the panel uses for online_count and alerts. This replaces the old
+// lexicographic selection, which could admit a new device while
+// already over the limit and rejected a dual-stack device's second
+// stack at the limit.
 func (t *ConnTracker) checkDeviceGate(us *userStats, userID int, sourceIP string, limit int) bool {
 	if us == nil || limit <= 0 {
 		return false
 	}
 
 	us.mu.RLock()
-	localIPs := make(map[string]bool, len(us.ips))
+	merged := make(map[string]bool, len(us.ips))
 	for ip := range us.ips {
-		localIPs[ip] = true
+		merged[ip] = true
 	}
-	localCount := len(us.ips)
 	us.mu.RUnlock()
 
 	// Already known locally
-	if localIPs[sourceIP] {
+	if merged[sourceIP] {
 		return false
 	}
 
-	// Check global state freshness
 	t.globalMu.RLock()
 	globalStale := time.Since(t.globalLastUpdate) > 60*time.Second
 	globalIPs := t.globalDevices[userID]
 	t.globalMu.RUnlock()
 
-	// Stale or missing global state → local-only check
-	if globalStale || globalIPs == nil {
-		if localCount < limit {
+	if !globalStale && globalIPs != nil {
+		// Known globally (from other node)
+		if globalIPs[sourceIP] {
 			return false
 		}
-		ipList := make([]string, 0, localCount+1)
-		for ip := range localIPs {
-			ipList = append(ipList, ip)
+		for ip := range globalIPs {
+			merged[ip] = true
 		}
-		ipList = append(ipList, sourceIP)
-		sort.Strings(ipList)
-		for i := 0; i < limit && i < len(ipList); i++ {
-			if ipList[i] == sourceIP {
-				return false
-			}
-		}
-		nlog.Core().Debug("device limit: local over limit, rejecting",
-			"userID", userID, "ip", sourceIP, "localIPs", localCount, "limit", limit)
-		return true
 	}
 
-	// Known globally (from other node)
-	if globalIPs[sourceIP] {
+	if kernel.DualStackAdmits(merged, sourceIP, limit) {
 		return false
 	}
-
-	// Merge local + global
-	allIPs := make(map[string]bool)
-	for ip := range localIPs {
-		allIPs[ip] = true
-	}
-	for ip := range globalIPs {
-		allIPs[ip] = true
-	}
-
-	if len(allIPs) < limit {
-		return false
-	}
-
-	// Over limit → lexicographic selection
-	ipList := make([]string, 0, len(allIPs)+1)
-	for ip := range allIPs {
-		ipList = append(ipList, ip)
-	}
-	ipList = append(ipList, sourceIP)
-	sort.Strings(ipList)
-
-	for i := 0; i < limit && i < len(ipList); i++ {
-		if ipList[i] == sourceIP {
-			return false
-		}
-	}
-	nlog.Core().Debug("device limit: total over limit, rejecting",
-		"userID", userID, "ip", sourceIP, "totalIPs", len(allIPs), "limit", limit)
+	nlog.Core().Debug("device limit: over limit, rejecting",
+		"userID", userID, "ip", sourceIP, "devices", kernel.DualStackDeviceCount(merged), "limit", limit)
 	return true
 }
 
@@ -536,26 +501,12 @@ func (t *ConnTracker) gateDeviceAndRegister(us *userStats, userID int, sourceIP 
 		}
 	}
 
-	if len(merged) < limit {
+	// Dual-stack pairing admission, same rule as checkDeviceGate,
+	// decided under the write lock.
+	if kernel.DualStackAdmits(merged, sourceIP, limit) {
 		us.connCount++
 		us.ips[sourceIP]++
 		return true
-	}
-
-	// Over limit: deterministic lexicographic admission, same rule as
-	// checkDeviceGate, but decided under the write lock.
-	ipList := make([]string, 0, len(merged)+1)
-	for ip := range merged {
-		ipList = append(ipList, ip)
-	}
-	ipList = append(ipList, sourceIP)
-	sort.Strings(ipList)
-	for i := 0; i < limit && i < len(ipList); i++ {
-		if ipList[i] == sourceIP {
-			us.connCount++
-			us.ips[sourceIP]++
-			return true
-		}
 	}
 	return false
 }

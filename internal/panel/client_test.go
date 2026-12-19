@@ -335,3 +335,35 @@ func TestStringOrArrayDecodeHook_String(t *testing.T) {
 		t.Errorf("got %q, want %q", cfg.PaddingScheme, want)
 	}
 }
+
+func TestReportEmptyAliveSnapshotIsSentNilIsOmitted(t *testing.T) {
+	var bodies []map[string]json.RawMessage
+	ts, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		bodies = append(bodies, body)
+		json.NewEncoder(w).Encode(map[string]bool{"data": true})
+	})
+	defer ts.Close()
+
+	// Non-nil empty snapshot: "nobody online" must reach the panel as {}
+	// so stale device rows are cleared.
+	if err := client.Report(nil, map[int][]string{}, nil, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, nil, ""); err != nil {
+		t.Fatalf("Report empty alive: %v", err)
+	}
+	// Nil snapshot: unchanged, field omitted entirely.
+	if err := client.Report(nil, nil, nil, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, nil, ""); err != nil {
+		t.Fatalf("Report nil alive: %v", err)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("got %d requests, want 2", len(bodies))
+	}
+	if got := string(bodies[0]["alive"]); got != "{}" {
+		t.Errorf("empty alive snapshot sent as %q, want {}", got)
+	}
+	if _, ok := bodies[1]["alive"]; ok {
+		t.Errorf("nil alive snapshot must be omitted, got %s", bodies[1]["alive"])
+	}
+}

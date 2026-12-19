@@ -135,7 +135,11 @@ func (c *Client) Report(traffic map[int][2]int64, alive map[int][]string, online
 		}()
 	}
 
-	if len(alive) > 0 {
+	// alive is a snapshot: nil means "unchanged, omit", while a non-nil
+	// empty map means "nobody online" and MUST be sent as {} so the panel
+	// clears this node's stale device rows instead of counting them
+	// until TTL expiry.
+	if alive != nil {
 		a := aliveMapPool.Get().(map[string][]string)
 		for uid, ips := range alive {
 			a[strconv.Itoa(uid)] = ips
@@ -301,9 +305,10 @@ func (c *Client) PushTraffic(data map[int][2]int64) error {
 	return c.postJSON("/api/v1/server/UniProxy/push", payload)
 }
 
-// PushAlive submits online user IPs
+// PushAlive submits online user IPs. A non-nil empty map is sent as {}
+// ("nobody online", clear stale device rows); nil is a no-op.
 func (c *Client) PushAlive(data map[int][]string) error {
-	if len(data) == 0 {
+	if data == nil {
 		return nil
 	}
 	payload := make(map[string]interface{}, len(data))

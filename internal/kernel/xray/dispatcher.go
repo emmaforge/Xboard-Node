@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"reflect"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -584,24 +583,13 @@ func (d *LimitDispatcher) checkDeviceLimitLocked(email, sourceIP string, limit i
 		}
 	}
 
-	if len(effective) < limit {
+	// Dual-stack pairing admission (kernel.DualStackAdmits): one
+	// device's v4+v6 pair counts once, matching the panel's
+	// online_count rule. Replaces lexicographic selection, which
+	// rejected a dual-stack device's second stack at the limit.
+	if kernel.DualStackAdmits(effective, sourceIP, limit) {
 		ips[sourceIP]++
 		return false
-	}
-
-	// Over limit — deterministic: allow lowest IPs lexicographically.
-	ipList := make([]string, 0, len(effective)+1)
-	for ip := range effective {
-		ipList = append(ipList, ip)
-	}
-	ipList = append(ipList, sourceIP)
-	sort.Strings(ipList)
-
-	for i := 0; i < limit && i < len(ipList); i++ {
-		if ipList[i] == sourceIP {
-			ips[sourceIP]++
-			return false
-		}
 	}
 	return true
 }

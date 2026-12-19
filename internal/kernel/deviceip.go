@@ -35,3 +35,43 @@ func NormalizeDeviceIP(s string) string {
 	}
 	return ip.Mask(net.CIDRMask(64, 128)).String()
 }
+
+// DualStackDeviceCount counts devices in a set of canonical device IPs
+// (NormalizeDeviceIP output), pairing dual-stack addresses: one
+// physical device on a dual-stack network appears as one IPv4 address
+// plus one IPv6 /64, and counting both tripped device limits for
+// ordinary users. IP data alone cannot prove which v4/v6 addresses
+// share a device, so this is a bounded heuristic: addresses pair
+// one-to-one across stacks, i.e. the count is max(v4, v6). It never
+// drops below the larger single-stack count, so single-stack sharing
+// is unaffected and at most half the addresses can be discounted.
+// The panel implements the identical rule for online_count, alerts,
+// alivelist, and the dashboard, so admission and display agree.
+func DualStackDeviceCount(ips map[string]bool) int {
+	v4, v6 := 0, 0
+	for ip := range ips {
+		if strings.Contains(ip, ":") {
+			v6++
+		} else {
+			v4++
+		}
+	}
+	if v6 > v4 {
+		return v6
+	}
+	return v4
+}
+
+// DualStackAdmits reports whether adding candidate (canonical form,
+// not already in ips) keeps the dual-stack device count within limit.
+func DualStackAdmits(ips map[string]bool, candidate string, limit int) bool {
+	if ips[candidate] {
+		return true
+	}
+	withCandidate := make(map[string]bool, len(ips)+1)
+	for ip := range ips {
+		withCandidate[ip] = true
+	}
+	withCandidate[candidate] = true
+	return DualStackDeviceCount(withCandidate) <= limit
+}
