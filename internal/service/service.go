@@ -116,6 +116,9 @@ type Service struct {
 	reportMu        sync.Mutex
 	pendingReportID string
 	restAliveHash   string
+	// restAliveSentAt is when a REST report last confirmed carrying
+	// the alive snapshot; drives the periodic force-resend below.
+	restAliveSentAt time.Time
 
 	// wsAliveHash is the alive-IP snapshot hash last confirmed queued
 	// via the WS device report. Main-loop goroutine only (device
@@ -124,6 +127,9 @@ type Service struct {
 	// node re-authenticates, so the current snapshot must be re-sent
 	// even if it has not changed.
 	wsAliveHash string
+	// wsAliveSentAt is when the WS device report last confirmed
+	// queueing the alive snapshot; drives the periodic force-resend.
+	wsAliveSentAt time.Time
 
 	// pushActive prevents overlapping push/pull goroutines.
 	pushActive atomic.Bool
@@ -619,6 +625,7 @@ func (s *Service) handleWSStatus(ctx context.Context, status controlplane.Status
 		// (re)authenticates, so force the next device report to
 		// re-send the current alive-IP snapshot even if unchanged.
 		s.wsAliveHash = ""
+		s.wsAliveSentAt = time.Time{}
 		// Use nodeLog if available, otherwise core
 		if s.nodeLog != nil {
 			s.nodeLog.Info("ws connected")
@@ -1697,24 +1704,49 @@ func (s *Service) reportBatchID() string {
 	return s.pendingReportID
 }
 
+// aliveForceResendInterval bounds how long an unchanged alive-IP
+// snapshot may go unreported. The panel only counts device rows
+// refreshed within its 300s online window, so a stable connection
+// (same users, same IPs) whose snapshot is hash-skipped forever
+// would age out panel-side and read as offline — dashboard online
+// users/devices drop to zero and the device limit stops counting —
+// even though traffic keeps flowing. Force a re-send at least this
+// often on both report paths (WS device report and REST report);
+// 120s leaves ample margin inside the panel's 300s window.
+const aliveForceResendInterval = 120 * time.Second
+
+// aliveSnapshotDue reports whether the snapshot with the given hash
+// must be (re)sent: it changed since the last confirmed send, was
+// never sent (zero lastSentAt), or the last confirmed send is at
+// least aliveForceResendInterval old.
+func aliveSnapshotDue(hash, lastHash string, lastSentAt, now time.Time) bool {
+	if hash != lastHash || lastSentAt.IsZero() {
+		return true
+	}
+	return now.Sub(lastSentAt) >= aliveForceResendInterval
+}
+
 // confirmReportSent records a successful report: the batch ID is
 // retired (the next flush mints a new one) and aliveHash becomes the
 // REST consumer's last-sent alive-IP snapshot hash.
-func (s *Service) confirmReportSent(id, aliveHash string) {
+func (s *Service) confirmReportSent(id, aliveHash string, aliveSent bool) {
 	s.reportMu.Lock()
 	defer s.reportMu.Unlock()
 	if s.pendingReportID == id {
 		s.pendingReportID = ""
 	}
 	s.restAliveHash = aliveHash
+	if aliveSent {
+		s.restAliveSentAt = time.Now()
+	}
 }
 
-// restSentAliveHash returns the alive-IP snapshot hash last confirmed
-// sent in a REST report.
-func (s *Service) restSentAliveHash() string {
+// restSentAlive returns the alive-IP snapshot hash last confirmed
+// sent in a REST report and when that send was confirmed.
+func (s *Service) restSentAlive() (string, time.Time) {
 	s.reportMu.Lock()
 	defer s.reportMu.Unlock()
-	return s.restAliveHash
+	return s.restAliveHash, s.restAliveSentAt
 }
 
 // pushReportAsync sends the report in a background goroutine so the select
@@ -1735,11 +1767,15 @@ func (s *Service) pushReportAsync() {
 
 	traffic := s.tracker.FlushTraffic()
 	// Alive IPs are a snapshot, not deltas: peek without consuming and
-	// include them only when they changed since the last REST report
-	// this service confirmed. On failure nothing is restored and the
-	// hash is not advanced, so the next cycle re-sends the snapshot.
+	// include them when they changed since the last REST report this
+	// service confirmed, or when the last confirmed snapshot is at
+	// least aliveForceResendInterval old (panel device rows expire
+	// after 300s without a refresh). On failure nothing is restored
+	// and the hash/time are not advanced, so the next cycle re-sends.
 	aliveIPs, aliveHash := s.tracker.PeekAliveIPs()
-	if aliveHash == s.restSentAliveHash() {
+	lastHash, lastSentAt := s.restSentAlive()
+	aliveSent := aliveSnapshotDue(aliveHash, lastHash, lastSentAt, time.Now())
+	if !aliveSent {
 		aliveIPs = nil
 	}
 	reportID := s.reportBatchID()
@@ -1760,7 +1796,7 @@ func (s *Service) pushReportAsync() {
 			s.pushBackoff.onFailure()
 			return
 		}
-		s.confirmReportSent(reportID, aliveHash)
+		s.confirmReportSent(reportID, aliveHash, aliveSent)
 		s.pushBackoff.onSuccess()
 		nlog.ReportPushed(len(traffic), len(online))
 	}()
@@ -1796,7 +1832,7 @@ func (s *Service) pushReportSync() {
 		nlog.Core().Warn("failed to push final report", "error", err)
 		return
 	}
-	s.confirmReportSent(reportID, aliveHash)
+	s.confirmReportSent(reportID, aliveHash, true)
 }
 
 // buildMetrics aggregates node-level metrics to be reported to the panel.
@@ -1927,7 +1963,9 @@ func computeUserHash(users []model.UserSpec) string {
 //
 // The snapshot is peeked from the tracker, not flushed: this consumer
 // tracks the last hash it confirmed queued in s.wsAliveHash and skips
-// unchanged snapshots. On failure the hash is not advanced, so the next
+// unchanged snapshots, except that an unchanged snapshot is still
+// force-resent every aliveForceResendInterval so panel-side device
+// rows never age out of the panel's online window. On failure the hash is not advanced, so the next
 // tick re-sends the same snapshot — no restore step is needed (unlike
 // traffic deltas, a snapshot is still fully available on re-peek).
 // handleWSStatus resets wsAliveHash on (re)connect because the panel
@@ -1938,7 +1976,7 @@ func (s *Service) sendDeviceBatch() {
 	}
 
 	devices, hash := s.tracker.PeekAliveIPs()
-	if hash == s.wsAliveHash {
+	if !aliveSnapshotDue(hash, s.wsAliveHash, s.wsAliveSentAt, time.Now()) {
 		nlog.Core().Debug("device snapshot unchanged, skipping")
 		return
 	}
@@ -1947,6 +1985,7 @@ func (s *Service) sendDeviceBatch() {
 		return
 	}
 	s.wsAliveHash = hash
+	s.wsAliveSentAt = time.Now()
 	nlog.Core().Debug("device snapshot sent", "users", len(devices))
 }
 

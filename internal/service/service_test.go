@@ -996,6 +996,108 @@ func TestSendDeviceBatchResendsAfterReconnect(t *testing.T) {
 	}
 }
 
+// An unchanged alive snapshot must still be force-resent once the
+// last confirmed send is aliveForceResendInterval old: panel device
+// rows expire after 300s without a refresh, so hash-skipping a
+// stable connection forever makes it read as offline panel-side.
+func TestAliveSnapshotDue(t *testing.T) {
+	now := time.Now()
+	cases := []struct {
+		name       string
+		hash       string
+		lastHash   string
+		lastSentAt time.Time
+		want       bool
+	}{
+		{"changed", "b", "a", now, true},
+		{"never sent", "a", "a", time.Time{}, true},
+		{"unchanged fresh", "a", "a", now.Add(-time.Second), false},
+		{"unchanged just inside interval", "a", "a", now.Add(-aliveForceResendInterval + time.Second), false},
+		{"unchanged at interval", "a", "a", now.Add(-aliveForceResendInterval), true},
+		{"unchanged stale", "a", "a", now.Add(-10 * time.Minute), true},
+	}
+	for _, tc := range cases {
+		if got := aliveSnapshotDue(tc.hash, tc.lastHash, tc.lastSentAt, now); got != tc.want {
+			t.Errorf("%s: aliveSnapshotDue = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	if aliveForceResendInterval >= 300*time.Second {
+		t.Fatalf("force-resend interval %v must stay inside the panel 300s online window", aliveForceResendInterval)
+	}
+}
+
+// WS path: an unchanged snapshot is skipped while fresh, then
+// force-resent once the last confirmed send ages past the interval.
+func TestSendDeviceBatchForceResendsStaleSnapshot(t *testing.T) {
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	client := &fakePushClient{name: "ok", connected: true}
+	s.wsClient = client
+	s.tracker.Process(nil, map[int]map[string]bool{1: {"1.1.1.1": true}}, 1)
+
+	s.sendDeviceBatch()
+	s.sendDeviceBatch()
+	if client.deviceReportCalls != 1 {
+		t.Fatalf("deviceReportCalls = %d, want 1 (unchanged fresh snapshot skipped)", client.deviceReportCalls)
+	}
+
+	s.wsAliveSentAt = time.Now().Add(-aliveForceResendInterval - time.Second)
+	s.sendDeviceBatch()
+	if client.deviceReportCalls != 2 {
+		t.Fatalf("deviceReportCalls = %d, want 2 (stale snapshot force-resent)", client.deviceReportCalls)
+	}
+	// The force-resend refreshed the timestamp: skipped again.
+	s.sendDeviceBatch()
+	if client.deviceReportCalls != 2 {
+		t.Fatalf("deviceReportCalls = %d, want 2 (fresh again after force-resend)", client.deviceReportCalls)
+	}
+}
+
+// REST path: an unchanged snapshot is omitted while fresh, then
+// force-included once the last confirmed snapshot ages past the
+// interval; a report that omits it must not refresh the timestamp.
+func TestPushReportAsyncForceResendsStaleAlive(t *testing.T) {
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	s.source = &fakeSource{}
+	sink := &recordingSink{}
+	s.sink = sink
+	s.tracker.Process(nil, map[int]map[string]bool{1: {"1.1.1.1": true}}, 1)
+
+	waitReports := func(n int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if len(sink.reports) >= n && !s.pushActive.Load() {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("reports = %d, want at least %d", len(sink.reports), n)
+	}
+
+	s.pushReportAsync()
+	waitReports(1)
+	if len(sink.reports[0].Alive[1]) != 1 {
+		t.Fatalf("first report alive = %v, want snapshot included", sink.reports[0].Alive)
+	}
+
+	s.pushReportAsync()
+	waitReports(2)
+	if sink.reports[1].Alive != nil {
+		t.Fatalf("second report alive = %v, want omitted while fresh", sink.reports[1].Alive)
+	}
+
+	s.reportMu.Lock()
+	s.restAliveSentAt = time.Now().Add(-aliveForceResendInterval - time.Second)
+	s.reportMu.Unlock()
+	s.pushReportAsync()
+	waitReports(3)
+	if len(sink.reports[2].Alive[1]) != 1 {
+		t.Fatalf("third report alive = %v, want stale snapshot force-resent", sink.reports[2].Alive)
+	}
+}
+
 // recordingSink captures every Report payload and can be told to fail.
 type recordingSink struct {
 	fakeSink
