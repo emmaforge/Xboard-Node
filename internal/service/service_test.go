@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1068,24 +1069,24 @@ func TestPushReportAsyncForceResendsStaleAlive(t *testing.T) {
 		t.Helper()
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
-			if len(sink.reports) >= n && !s.pushActive.Load() {
+			if sink.count() >= n && !s.pushActive.Load() {
 				return
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
-		t.Fatalf("reports = %d, want at least %d", len(sink.reports), n)
+		t.Fatalf("reports = %d, want at least %d", sink.count(), n)
 	}
 
 	s.pushReportAsync()
 	waitReports(1)
-	if len(sink.reports[0].Alive[1]) != 1 {
-		t.Fatalf("first report alive = %v, want snapshot included", sink.reports[0].Alive)
+	if len(sink.at(0).Alive[1]) != 1 {
+		t.Fatalf("first report alive = %v, want snapshot included", sink.at(0).Alive)
 	}
 
 	s.pushReportAsync()
 	waitReports(2)
-	if sink.reports[1].Alive != nil {
-		t.Fatalf("second report alive = %v, want omitted while fresh", sink.reports[1].Alive)
+	if sink.at(1).Alive != nil {
+		t.Fatalf("second report alive = %v, want omitted while fresh", sink.at(1).Alive)
 	}
 
 	s.reportMu.Lock()
@@ -1093,8 +1094,8 @@ func TestPushReportAsyncForceResendsStaleAlive(t *testing.T) {
 	s.reportMu.Unlock()
 	s.pushReportAsync()
 	waitReports(3)
-	if len(sink.reports[2].Alive[1]) != 1 {
-		t.Fatalf("third report alive = %v, want stale snapshot force-resent", sink.reports[2].Alive)
+	if len(sink.at(2).Alive[1]) != 1 {
+		t.Fatalf("third report alive = %v, want stale snapshot force-resent", sink.at(2).Alive)
 	}
 }
 
@@ -1102,12 +1103,27 @@ func TestPushReportAsyncForceResendsStaleAlive(t *testing.T) {
 type recordingSink struct {
 	fakeSink
 	err     error
+	mu      sync.Mutex
 	reports []controlplane.ReportPayload
 }
 
 func (r *recordingSink) Report(p controlplane.ReportPayload) error {
+	r.mu.Lock()
 	r.reports = append(r.reports, p)
+	r.mu.Unlock()
 	return r.err
+}
+
+func (r *recordingSink) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.reports)
+}
+
+func (r *recordingSink) at(i int) controlplane.ReportPayload {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.reports[i]
 }
 
 // The shutdown report must harvest the kernel's latest cumulative
@@ -1130,7 +1146,7 @@ func TestPushReportSyncHarvestsFinalTraffic(t *testing.T) {
 	if len(sink.reports) != 1 {
 		t.Fatalf("reports = %d, want 1", len(sink.reports))
 	}
-	got := sink.reports[0]
+	got := sink.at(0)
 	if got.Traffic[7] != [2]int64{100, 200} {
 		t.Fatalf("final report traffic = %v, want user 7 {100 200} from the shutdown harvest", got.Traffic)
 	}
@@ -1156,7 +1172,7 @@ func TestPushReportSyncReusesBatchIDAfterFailure(t *testing.T) {
 	if len(sink.reports) != 1 {
 		t.Fatalf("reports = %d, want 1", len(sink.reports))
 	}
-	firstID := sink.reports[0].ReportID
+	firstID := sink.at(0).ReportID
 	if firstID == "" {
 		t.Fatal("first report carries no report_id")
 	}
@@ -1166,15 +1182,15 @@ func TestPushReportSyncReusesBatchIDAfterFailure(t *testing.T) {
 	if len(sink.reports) != 2 {
 		t.Fatalf("reports = %d, want 2", len(sink.reports))
 	}
-	if sink.reports[1].ReportID != firstID {
-		t.Fatalf("retry report_id = %q, want the failed batch's ID %q", sink.reports[1].ReportID, firstID)
+	if sink.at(1).ReportID != firstID {
+		t.Fatalf("retry report_id = %q, want the failed batch's ID %q", sink.at(1).ReportID, firstID)
 	}
 
 	s.pushReportSync() // genuinely new batch after a confirmed send
 	if len(sink.reports) != 3 {
 		t.Fatalf("reports = %d, want 3", len(sink.reports))
 	}
-	if sink.reports[2].ReportID == "" || sink.reports[2].ReportID == firstID {
-		t.Fatalf("new batch report_id = %q, want a fresh ID distinct from %q", sink.reports[2].ReportID, firstID)
+	if sink.at(2).ReportID == "" || sink.at(2).ReportID == firstID {
+		t.Fatalf("new batch report_id = %q, want a fresh ID distinct from %q", sink.at(2).ReportID, firstID)
 	}
 }
